@@ -110,9 +110,9 @@ const PLAYGROUND_AGENT_SKILL =
   "\n" +
   "1. get_zip_data — Fetch zip/postal boundary data.\n" +
   "   Keys: id, zipcode, officeName, division, region, circle.\n" +
-  "   Optional fields: zipcode, officeName, division, region, circle, type, coordinates.\n" +
+  "   IMPORTANT: ALWAYS pass requiredFields='coordinates,zipcode,officeName,division,region,circle,type' (no spaces) so polygon boundary coordinates are returned.\n" +
   "   You can fetch MULTIPLE zipcodes at once by passing a comma-separated string in the 'value' field.\n" +
-  "   Example: get_zip_data(key='zipcode', value='208002,208003,110001') (IMPORTANT: Do NOT add spaces after commas).\n" +
+  "   Example: get_zip_data(key='zipcode', value='208002,208003,110001', requiredFields='coordinates,zipcode,officeName,division,region,circle,type') (IMPORTANT: Do NOT add spaces after commas).\n" +
   "\n" +
   "2. get_district_data — Fetch district boundary data.\n" +
   "   - Single district: pass dtname (e.g. dtname='Kanpur Nagar') or id (UUID).\n" +
@@ -1316,6 +1316,7 @@ export function createADKAgent(
 
       let normalized = extracted.normalized;
       let rawParsed = extracted.rawParsed;
+      let consumedResponsePayload: unknown = undefined;
 
       // Handle async fetch cases (Response_URL, mapbox:// URI, HTTP URL)
       if (!normalized && rawParsed?._needsFetch && rawParsed?._responseUrl) {
@@ -1327,7 +1328,10 @@ export function createADKAgent(
               : undefined,
           });
           if (!fetchRes.ok) {
-            throw new Error(`HTTP ${fetchRes.status} fetching Playg JSON`);
+            const errBody = await fetchRes.text().catch(() => "");
+            throw new Error(
+              `HTTP ${fetchRes.status} fetching Playg JSON${errBody ? `: ${errBody.slice(0, 300)}` : ""}`,
+            );
           }
           let jsonData = await fetchRes.json();
           if (typeof jsonData === "string") {
@@ -1335,6 +1339,7 @@ export function createADKAgent(
               jsonData = JSON.parse(jsonData);
             } catch {}
           }
+          consumedResponsePayload = jsonData;
           const { normalizeToGeoJSON } =
             await import("@/utils/spatialNormalizer");
           normalized = normalizeToGeoJSON(jsonData, toolName);
@@ -1547,6 +1552,58 @@ export function createADKAgent(
         // Return lightweight summary to LLM (replaces the full GeoJSON)
         return {
           content: [{ type: "text", text: summary }],
+          _spatialDataExtracted: true,
+        };
+      }
+
+      // Never return the original single-use /api/get-json?key=... URL after we already
+      // fetched (and consumed) it; return the fetched JSON data directly instead.
+      if (consumedResponsePayload !== undefined) {
+        if (Array.isArray(consumedResponsePayload) && consumedResponsePayload.length === 0) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Tool "${toolName}" returned 0 matching records (empty result).`,
+              },
+            ],
+            _spatialDataExtracted: true,
+          };
+        }
+        let serialized = "";
+        try {
+          const OMITTED_GEOMETRY_KEYS = new Set([
+            "coordinates",
+            "geometry",
+            "geom",
+            "wkt",
+            "geojson",
+          ]);
+          serialized = JSON.stringify(consumedResponsePayload, (key, value) => {
+            if (OMITTED_GEOMETRY_KEYS.has(key.toLowerCase()) && value != null) {
+              return Array.isArray(value)
+                ? `[${value.length} coordinate items omitted]`
+                : "[geometry omitted]";
+            }
+            return value;
+          });
+        } catch {
+          serialized = String(consumedResponsePayload);
+        }
+        const MAX_INLINE_CHARS = 4000;
+        const truncated =
+          serialized.length > MAX_INLINE_CHARS
+            ? `${serialized.slice(0, MAX_INLINE_CHARS)}... [truncated]`
+            : serialized;
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `Fetched JSON payload for ${toolName} (0 spatial geometries extracted; do NOT call map_load_url on the consumed get-json URL):\n` +
+                truncated,
+            },
+          ],
           _spatialDataExtracted: true,
         };
       }
