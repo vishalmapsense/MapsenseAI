@@ -11,7 +11,11 @@
  * ─────────────────────────────────────────────────────────────
  */
 
-import { MAPBOX_MCP_CONFIG } from "@/config/mcp.config";
+import {
+  formatErrorWithCause,
+  getMapboxRuntimeConfig,
+  isServerlessRuntime,
+} from "./mcpRuntime";
 import { MCPProxyRequest, MCPProxyResponse, MCPTool } from "@/types/mcp.types";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -41,12 +45,12 @@ async function getMcpClient(): Promise<Client> {
     }
   }
 
-  const hostedUrl = MAPBOX_MCP_CONFIG.hostedUrl;
-  const scriptPath = MAPBOX_MCP_CONFIG.serverScriptPath;
-  const accessToken = MAPBOX_MCP_CONFIG.accessToken;
+  const { hostedUrl, scriptPath, accessToken } = getMapboxRuntimeConfig();
+  let hostedErrorMsg: string | null = null;
 
   // 1. Try Hosted Endpoint first (https://mcp.mapbox.com/mcp)
   if (hostedUrl) {
+    let httpClient: Client | null = null;
     try {
       console.log(`[MCP] Attempting connection to Mapbox hosted endpoint: ${hostedUrl}`);
       const httpTransport = new StreamableHTTPClientTransport(
@@ -54,7 +58,7 @@ async function getMcpClient(): Promise<Client> {
         {
           requestInit: {
             headers: {
-              "Accept": "application/json, text/event-stream",
+              Accept: "application/json, text/event-stream",
               "Content-Type": "application/json",
               ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
             },
@@ -62,7 +66,7 @@ async function getMcpClient(): Promise<Client> {
         }
       );
 
-      const client = new Client(
+      httpClient = new Client(
         {
           name: "mapsense-ai",
           version: "1.0.0",
@@ -72,22 +76,51 @@ async function getMcpClient(): Promise<Client> {
         }
       );
 
-      await client.connect(httpTransport);
-      const tools = await client.listTools();
+      await httpClient.connect(httpTransport);
+      const tools = await httpClient.listTools();
       if (tools && tools.tools && tools.tools.length > 0) {
         console.log(`✅ [MCP] Connected to Mapbox hosted endpoint! (${tools.tools.length} tools)`);
-        mcpClient = client;
+        mcpClient = httpClient;
         (globalThis as any)._mcpClient = mcpClient;
         return mcpClient;
       }
+      hostedErrorMsg = "Mapbox hosted endpoint returned 0 tools";
+      await httpClient.close().catch(() => {});
     } catch (httpErr: any) {
+      hostedErrorMsg = formatErrorWithCause(httpErr);
+      if (httpClient) {
+        await httpClient.close().catch(() => {});
+      }
       console.warn(
-        `⚠️ [MCP] Hosted endpoint connection failed (${httpErr?.message || httpErr}). Falling back to stdio...`
+        `⚠️ [MCP] Hosted endpoint connection failed (${hostedErrorMsg}).`
       );
     }
   }
 
-  // 2. Fallback to stdio process (node scriptPath or npx @mapbox/mcp-server)
+  // 2. Fallback to stdio process only when local script exists or outside serverless runtime
+  const isAuthOrTokenFailure = Boolean(
+    hostedErrorMsg &&
+      (!accessToken ||
+        /unauthorized|invalid token|invalid authorization/i.test(hostedErrorMsg))
+  );
+  if (isAuthOrTokenFailure) {
+    throw new Error(
+      `Mapbox hosted MCP (${hostedUrl}) rejected authentication (${hostedErrorMsg})` +
+        (!accessToken
+          ? " — MAPBOX_SECRET_TOKEN / MAPBOX_ACCESS_TOKEN is missing in server runtime environment."
+          : " — verify MAPBOX_SECRET_TOKEN in environment variables.")
+    );
+  }
+
+  const canUseStdioFallback = Boolean(scriptPath) || !isServerlessRuntime();
+  if (!canUseStdioFallback) {
+    throw new Error(
+      hostedErrorMsg
+        ? `Mapbox hosted MCP (${hostedUrl}) failed (${hostedErrorMsg}). Local npx stdio fallback is disabled in serverless environments.`
+        : "Mapbox MCP is not configured: set MAPBOX_MCP_URL and MAPBOX_SECRET_TOKEN."
+    );
+  }
+
   const command = scriptPath ? "node" : "npx";
   const args = scriptPath ? [scriptPath] : ["-y", "@mapbox/mcp-server"];
 
@@ -208,7 +241,16 @@ export async function callMCPProcess(
       throw new Error(`Unsupported MCP method: ${method}`);
     } catch (err: any) {
       lastError = err;
-      console.error(`[MCP] Attempt ${attempt + 1} failed:`, err.message);
+      const errMsg = err?.message || String(err);
+      console.error(`[MCP] Attempt ${attempt + 1} failed:`, errMsg);
+
+      const isNonRetryableConfigOrAuth =
+        /rejected authentication|is missing in server runtime|disabled in serverless|not configured|Unauthorized|Invalid token|Invalid authorization header/i.test(
+          errMsg
+        );
+      if (isNonRetryableConfigOrAuth) {
+        break;
+      }
 
       if (attempt < MAX_RETRIES) {
         // Wait a bit before retrying

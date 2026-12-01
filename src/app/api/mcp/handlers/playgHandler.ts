@@ -1,4 +1,7 @@
-import { PLAYG_MCP_CONFIG } from "@/config/mcp.config";
+import {
+  formatErrorWithCause,
+  getPlaygRuntimeConfig,
+} from "./mcpRuntime";
 import { extractPlaygResponseUrl } from "@/agents/utils/spatialDataInterceptor";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -21,20 +24,19 @@ async function getPlaygMcpClient(): Promise<Client> {
     }
   }
 
-  const hostedUrl = process.env.PLAYG_MCP_URL ?? PLAYG_MCP_CONFIG.hostedUrl;
-  const scriptPath =
-    process.env.PLAYG_MCP_SCRIPT_PATH || PLAYG_MCP_CONFIG.serverScriptPath;
-  const rawBearerToken = (
-    process.env.PLAYG_BEARER_TOKEN ||
-    process.env.BEARER_TOKEN ||
-    PLAYG_MCP_CONFIG.bearerToken
-  )
-    .replace(/^Bearer\s+/i, "")
-    .trim();
+  const {
+    hostedUrl,
+    scriptPath,
+    apiBase,
+    redisUrl,
+    bearerToken: rawBearerToken,
+  } = getPlaygRuntimeConfig();
+  let hostedErrorMsg: string | null = null;
 
   // 1. Try Hosted Endpoint first (https://playg-mcp-server.vercel.app/)
   // Note: Send raw JWT (without "Bearer ") because playg-mcp-server prepends "Bearer " itself.
   if (hostedUrl) {
+    let httpClient: Client | null = null;
     try {
       console.log(`[Playg MCP] Attempting connection to hosted endpoint: ${hostedUrl}`);
       const httpTransport = new StreamableHTTPClientTransport(
@@ -50,30 +52,40 @@ async function getPlaygMcpClient(): Promise<Client> {
         }
       );
 
-      const client = new Client(
+      httpClient = new Client(
         { name: "mapsense-playg", version: "1.0.0" },
         { capabilities: {} }
       );
 
-      await client.connect(httpTransport);
-      const tools = await client.listTools();
+      await httpClient.connect(httpTransport);
+      const tools = await httpClient.listTools();
       if (tools?.tools && tools.tools.length > 0) {
         console.log(`✅ [Playg MCP] Connected to hosted endpoint! (${tools.tools.length} tools)`);
-        playgMcpClient = client;
+        playgMcpClient = httpClient;
         (globalThis as any)._playgMcpClient = playgMcpClient;
         return playgMcpClient;
       }
+      hostedErrorMsg = "Playg hosted endpoint returned 0 tools";
+      await httpClient.close().catch(() => {});
     } catch (httpErr: any) {
+      hostedErrorMsg = formatErrorWithCause(httpErr);
+      if (httpClient) {
+        await httpClient.close().catch(() => {});
+      }
       console.warn(
-        `⚠️ [Playg MCP] Hosted endpoint connection failed (${httpErr?.message || httpErr}). Falling back to stdio...`
+        `⚠️ [Playg MCP] Hosted endpoint connection failed (${hostedErrorMsg}).`
       );
     }
   }
 
-  // 2. Fallback to local stdio process if PLAYG_MCP_SCRIPT_PATH is configured
+  // 2. Fallback to local stdio process only when an existing PLAYG_MCP_SCRIPT_PATH is available
   if (!scriptPath) {
     throw new Error(
-      "Playg MCP hosted endpoint failed and PLAYG_MCP_SCRIPT_PATH is not configured."
+      (hostedErrorMsg
+        ? `Playg hosted MCP (${hostedUrl}) failed (${hostedErrorMsg})`
+        : "Playg hosted MCP URL (PLAYG_MCP_URL) is not configured") +
+        (!rawBearerToken ? " [PLAYG_BEARER_TOKEN is missing in server runtime env]" : "") +
+        ", and no local PLAYG_MCP_SCRIPT_PATH exists on disk."
     );
   }
 
@@ -82,12 +94,9 @@ async function getPlaygMcpClient(): Promise<Client> {
     args: [scriptPath],
     env: {
       ...process.env,
-      PLAYG_API_BASE: process.env.PLAYG_API_BASE || PLAYG_MCP_CONFIG.apiBase,
+      PLAYG_API_BASE: apiBase,
       USER_AGENT: process.env.PLAYG_USER_AGENT || "playg-mcp-server/1.0",
-      REDIS_URL:
-        process.env.PLAYG_REDIS_URL ||
-        process.env.REDIS_URL ||
-        PLAYG_MCP_CONFIG.redisUrl,
+      REDIS_URL: redisUrl,
       BEARER_TOKEN: rawBearerToken,
       INSTANCE_PATH: process.env.DUCKDB_INSTANCE_PATH || ":memory:",
       FILE_PATH: "",
@@ -115,8 +124,9 @@ export async function getPlaygTools(): Promise<any> {
     (globalThis as any)._playgMcpTools = cachedPlaygTools;
     return result;
   } catch (error: any) {
-    console.error("[Playg MCP] Failed to get tools:", error.message);
-    return { tools: [] };
+    const errorMsg = formatErrorWithCause(error);
+    console.error("[Playg MCP] Failed to get tools:", errorMsg);
+    return { tools: [], error: errorMsg };
   }
 }
 
@@ -130,14 +140,20 @@ export async function callPlaygTool(
 
 export async function fetchPlaygJson(urlOrResponseText: string): Promise<any> {
   const url = extractPlaygResponseUrl(urlOrResponseText) ?? urlOrResponseText.trim();
-  const token =
-    process.env.PLAYG_BEARER_TOKEN || process.env.BEARER_TOKEN || "";
+  const { bearerToken: token } = getPlaygRuntimeConfig();
 
-  const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      headers: token
+        ? {
+            Authorization: `Bearer ${token}`,
+          }
+        : undefined,
+    });
+  } catch (err) {
+    throw new Error(`Failed to fetch Playg JSON from ${url}: ${formatErrorWithCause(err)}`);
+  }
 
   if (!res.ok) {
     throw new Error(`Failed to fetch Playg JSON (${res.status}): ${res.statusText}`);
