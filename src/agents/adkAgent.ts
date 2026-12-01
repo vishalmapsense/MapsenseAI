@@ -8,7 +8,12 @@ import {
 } from "@google/adk";
 import { ALL_CLIENT_TOOLS } from "@/config/clientTools";
 import { convertParametersToZod } from "./utils/zodMapper";
-import { MAPBOX_MCP_CONFIG, PLAYG_MCP_CONFIG } from "@/config/mcp.config";
+import {
+  formatErrorWithCause,
+  getMapboxRuntimeConfig,
+  getPlaygRuntimeConfig,
+  isServerlessRuntime,
+} from "@/app/api/mcp/handlers/mcpRuntime";
 import {
   extractSpatialFromResponse,
   extractMetadata,
@@ -1054,27 +1059,18 @@ export function createADKAgent(
     }
   }
 
-  const mapboxScriptPath =
-    process.env.MAPBOX_MCP_SCRIPT_PATH ||
-    MAPBOX_MCP_CONFIG.serverScriptPath;
-  const isServerlessRuntime = Boolean(
-    process.env.AWS_LAMBDA_FUNCTION_NAME ||
-    process.env.AWS_EXECUTION_ENV ||
-    process.env.VERCEL,
-  );
+  const {
+    hostedUrl: mapboxHostedUrl,
+    scriptPath: mapboxScriptPath,
+    accessToken: mapboxToken,
+  } = getMapboxRuntimeConfig();
   const mapboxCommand = mapboxScriptPath ? "node" : "npx";
   const mapboxArgs = mapboxScriptPath
     ? [mapboxScriptPath]
     : ["-y", "@mapbox/mcp-server"];
-  const mapboxToken =
-    process.env.MAPBOX_SECRET_TOKEN ||
-    process.env.MAPBOX_ACCESS_TOKEN ||
-    process.env.NEXT_PUBLIC_MAPBOX_SECRET_TOKEN ||
-    MAPBOX_MCP_CONFIG.accessToken;
-  const mapboxHostedUrl =
-    process.env.MAPBOX_MCP_URL || MAPBOX_MCP_CONFIG.hostedUrl;
 
-  const canUseMapboxStdioFallback = Boolean(mapboxScriptPath) || !isServerlessRuntime;
+  const canUseMapboxStdioFallback =
+    Boolean(mapboxScriptPath) || !isServerlessRuntime();
 
   const mapboxMcpToolset = new DynamicMapboxMCPToolset(
     // Primary: Hosted Mapbox MCP endpoint (https://mcp.mapbox.com/mcp)
@@ -1118,6 +1114,7 @@ export function createADKAgent(
     private enabled: boolean;
     private fallbackToolset?: MCPToolset;
     private cachedTools: any[] | null = null;
+    public lastLoadError: string | null = null;
 
     constructor(
       primaryParams: any,
@@ -1142,14 +1139,20 @@ export function createADKAgent(
           : tools;
       const sanitized = sanitizeMcpToolsForGemini(filtered);
       this.cachedTools = sanitized;
+      this.lastLoadError = null;
       return sanitized;
     }
 
     override async getTools(context?: any) {
-      if (!this.enabled) return [];
+      if (!this.enabled) {
+        this.lastLoadError = "Playg MCP is not configured (no PLAYG_MCP_URL or script path).";
+        return [];
+      }
       if (this.cachedTools && this.cachedTools.length > 0) {
         return this.cachedTools;
       }
+
+      let primaryErrMsg: string | null = null;
 
       // 1. Try Primary connection (Hosted endpoint when PLAYG_MCP_URL is configured, else stdio)
       try {
@@ -1163,14 +1166,16 @@ export function createADKAgent(
           );
           return result;
         }
+        primaryErrMsg = "Playg primary endpoint returned 0 tools.";
       } catch (err: any) {
+        primaryErrMsg = formatErrorWithCause(err);
         console.warn(
           `⚠️ [Playg MCP - ${this.label}] Primary connection failed:`,
-          err?.message || err,
+          primaryErrMsg,
         );
       }
 
-      // 2. Fallback to stdio if configured
+      // 2. Fallback to stdio only if an existing local script was configured
       if (this.fallbackToolset) {
         try {
           console.log(`[Playg MCP - ${this.label}] Falling back to stdio process...`);
@@ -1183,33 +1188,30 @@ export function createADKAgent(
             );
             return result;
           }
+          this.lastLoadError = `${primaryErrMsg || "Primary failed"}; stdio fallback returned 0 tools.`;
         } catch (fbErr: any) {
+          const fbMsg = formatErrorWithCause(fbErr);
+          this.lastLoadError = `${primaryErrMsg || "Primary failed"}; stdio fallback failed: ${fbMsg}`;
           console.error(
             `❌ [Playg MCP - ${this.label}] Both primary and stdio fallback failed:`,
-            fbErr?.message || fbErr,
+            fbMsg,
           );
         }
+      } else {
+        this.lastLoadError = primaryErrMsg;
       }
 
       return [];
     }
   }
 
-  const playgHostedUrl =
-    process.env.PLAYG_MCP_URL ?? PLAYG_MCP_CONFIG.hostedUrl;
-  const defaultPlaygScriptPath =
-    process.env.PLAYG_MCP_SCRIPT_PATH || PLAYG_MCP_CONFIG.serverScriptPath;
-  const defaultPlaygApiBase =
-    process.env.PLAYG_API_BASE || PLAYG_MCP_CONFIG.apiBase;
-  const defaultPlaygRedisUrl =
-    process.env.PLAYG_REDIS_URL || process.env.REDIS_URL || PLAYG_MCP_CONFIG.redisUrl;
-  const defaultPlaygBearerToken = (
-    process.env.PLAYG_BEARER_TOKEN ||
-    process.env.BEARER_TOKEN ||
-    PLAYG_MCP_CONFIG.bearerToken
-  )
-    .replace(/^Bearer\s+/i, "")
-    .trim();
+  const {
+    hostedUrl: playgHostedUrl,
+    scriptPath: defaultPlaygScriptPath,
+    apiBase: defaultPlaygApiBase,
+    redisUrl: defaultPlaygRedisUrl,
+    bearerToken: defaultPlaygBearerToken,
+  } = getPlaygRuntimeConfig();
 
   // playg-mcp-server (origin/main) reads ctx.http.req.headers.get("authorization")
   // verbatim without stripping "Bearer " and prepends "Bearer " in makePlaygReq().
@@ -1340,8 +1342,7 @@ export function createADKAgent(
             rawParsed = jsonData;
           }
         } catch (e: any) {
-          const causeCode = e?.cause?.code ? ` (${e.cause.code}: ${e.cause.message || ""})` : "";
-          const errDetail = `${e?.message || e}${causeCode}`;
+          const errDetail = formatErrorWithCause(e);
           console.error(`  ↳ Failed to fetch Response_URL:`, errDetail);
           return {
             isError: true,
