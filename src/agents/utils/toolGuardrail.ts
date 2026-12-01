@@ -213,6 +213,35 @@ export const toolGuardrailCallback = async (params: {
     }
   }
 
+  // 1e. Ensure get_zip_data always requests polygon coordinates so spatial interceptor renders the boundary
+  if (toolName === "get_zip_data" && params.args) {
+    const rawFields =
+      typeof params.args.requiredFields === "string" ? params.args.requiredFields : "";
+    const defaultFields = [
+      "coordinates",
+      "zipcode",
+      "officeName",
+      "division",
+      "region",
+      "circle",
+      "type",
+    ];
+    const requestedFields = rawFields
+      .split(",")
+      .map((f) => f.trim())
+      .filter(Boolean);
+    const mergedFields =
+      requestedFields.length === 0
+        ? defaultFields
+        : requestedFields.includes("coordinates")
+          ? requestedFields
+          : [...requestedFields, "coordinates"];
+    params.args.requiredFields = mergedFields.join(",");
+    console.log(
+      `🔧 [Guardrail] Normalized get_zip_data requiredFields=${params.args.requiredFields}`
+    );
+  }
+
   if (!toolName || !GUARDED_TOOLS.has(toolName)) {
     return undefined; // Not guarded — allow execution
   }
