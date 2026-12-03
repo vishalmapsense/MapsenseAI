@@ -1838,8 +1838,8 @@ EXECUTION RULES:
 - Execute the requested tool(s) and return a clear technical summary with all geographic data found.
 - CRITICAL: If a tool returns a URI, URL, or data reference (e.g. Response_URL, mapbox://temp/...) for spatial data, DO NOT try to fetch, query, or read it yourself. Simply return the URL reference as it is to the parent.
 - DO NOT call render_map_tool. DO NOT attempt to render the map.
-- DO NOT generate a final user-facing response. DO NOT transfer to any peer agent (only return to planner_agent).
-- When you are DONE, simply return your summary — control will automatically go back to your parent agent.
+- When you finish your tool call(s), either call 'transfer_to_agent' with agentName="planner_agent" (with no user-facing text) so 'planner_agent' hands off to 'verifying_agent', OR return a clear concise summary if finishing directly. Never return an empty response.
+- If the user asks a new question that belongs to another agent (e.g., map UI, Playground, DuckDB SQL), call transfer_to_agent(agentName="planner_agent").
 ${LANG_RULE}
 ${HITL_RULE}
 ${AGENT_SAFETY_STAND_RULE}`,
@@ -1876,8 +1876,8 @@ AUTH & ERROR HANDLING RULES (CRITICAL):
 EXECUTION RULES:
 - Execute the requested tool(s) and return a clear technical summary with all data found.
 - CRITICAL: If a tool returns a URI, URL, or data reference (e.g. Response_URL or /api/get-json?key=...), DO NOT try to fetch, query, or read it yourself (e.g., do not use DuckDB on it). Simply return the URL reference as it is to the parent.
-- DO NOT generate a final user-facing response unless returning a blocking error summary. DO NOT transfer to any peer agent (only transfer back to planner_agent if needed).
-- When you are DONE, simply return your summary — control will automatically go back to your parent agent.
+- When you finish your tool call(s), either call 'transfer_to_agent' with agentName="planner_agent" (with no user-facing text) so 'planner_agent' hands off to 'verifying_agent', OR return a clear concise summary if finishing directly (unless returning a blocking error summary). Never return an empty response.
+- If the user asks a new question that belongs to another agent (e.g., map UI, Mapbox, DuckDB SQL), call transfer_to_agent(agentName="planner_agent").
 ${LANG_RULE}
 ${HITL_RULE}
 ${AGENT_SAFETY_STAND_RULE}`,
@@ -1916,8 +1916,8 @@ EXECUTION RULES:
 - Only call run_duck_db_queries if the analysis explicitly requires backend processing or massive remote files not suited for the browser.
 - Return a clear technical summary of what the query did and key findings.
 - DO NOT reproduce all data rows in your response — the system sends results to the client automatically.
-- DO NOT generate a final user-facing response. DO NOT transfer to any other agent.
-- When you are DONE, simply return your summary.
+- When you finish your tool call(s), call transfer_to_agent(agentName="planner_agent") so 'planner_agent' hands off to 'verifying_agent' for the final user summary (or return a concise analytical summary directly if needed — never return an empty response).
+- If the user asks a new question outside DuckDB SQL/styling, call transfer_to_agent(agentName="planner_agent").
 ${LANG_RULE}
 ${HITL_RULE}
 ${AGENT_SAFETY_STAND_RULE}`,
@@ -1956,9 +1956,9 @@ EXECUTION RULES:
 - If asked to score a single PIN code or find amenities in a PIN code: call score_pincode_locus(pinCode, sector, specificAmenities).
 - You will receive coordinates, spatial data URLs, and context from the conversation history.
 - Use the appropriate map tool with the correct arguments (lat, lng, zoom, url, etc.).
-- If a previous agent provided a user-given HTTP URL to display, use 'map_load_url'. If it returned mapbox:// or Response_URL, DO NOT use map_load_url — the system auto-renders those.
-- After your tool call succeeds, return a concise technical summary of the actions performed.
-- DO NOT transfer to any other agent. DO NOT generate a final user-facing response.
+- If a previous agent provided a user-given HTTP URL or 'local-file://' reference to display, use 'map_load_url'. If it returned mapbox:// or Response_URL, DO NOT use map_load_url — the system auto-renders those.
+- After your tool call succeeds, call transfer_to_agent(agentName="planner_agent") so 'planner_agent' invokes 'verifying_agent', OR return a clear user-friendly confirmation summary of the actions performed (never return an empty response).
+- If the user asks a question requiring another agent (e.g., geocoding, SQL query, zip boundary), call transfer_to_agent(agentName="planner_agent").
 - If a tool call fails, try again with corrected arguments (max 2 retries).
 ${LANG_RULE}
 ${HITL_RULE}
@@ -1974,9 +1974,10 @@ ${AGENT_SAFETY_STAND_RULE}`,
   const verifyingAgent = new LlmAgent({
     model: modelToUse,
     name: "verifying_agent",
+    disallowTransferToParent: true,
     disallowTransferToPeers: true,
     description:
-      "Checks if all parts of the user's request were completed. Writes the final user response if done, or reports what is still pending.",
+      "Checks if all parts of the user's request were completed and writes the final user response.",
     instruction: `You are the Verifying Agent. You are called by planner_agent AFTER work agents have finished.
 
 ${VERIFYING_AGENT_SKILL}
@@ -2003,10 +2004,11 @@ ERROR DETECTION (CRITICAL — CHECK THIS FIRST):
   Example: "INCOMPLETE: Tool call failed with error 'Function map_ui_agent:map_rotate is not found'. The map rotation task was NOT completed. Need planner to route to map_ui_agent."
 - NEVER report success when errors are present in the conversation. Even if SOME tasks succeeded, if ANY task has an error, never claim it succeeded (unless explicitly handled above).
 
-IF EVERYTHING IS COMPLETE (AND NO ERRORS DETECTED):
+IF EVERYTHING IS COMPLETE (OR CLIENT ACTIONS WERE SCHEDULED — DO NOT MARK CLIENT SCHEDULED CALLS INCOMPLETE):
+- Note: 'map_load_url' (including 'local-file://' references), 'run_client_duckdb_query', 'map_style_layer', 'score_pincode_locus', and other client 'map_*' calls execute inside the user's browser immediately after scheduling. When the tool output says "Successfully scheduled..." or "Scheduled client DuckDB query...", consider that action COMPLETE and summarize clearly for the user what was loaded/queried/styled!
 - Write a final, friendly, well-formatted response directly to the user summarizing what was done.
 - Follow the RESPONSE FORMAT RULES above for proper formatting.
-- You are the ONLY agent that should produce user-facing text.
+- You MUST ALWAYS return a non-empty user-facing Markdown response (NEVER reply with an empty response or "INCOMPLETE:" when client actions were already scheduled).
 
 LOCUSSCORE & PIN CODE INTELLIGENCE RULES (CRITICAL):
 - LocusScore tools ('score_pincode_locus' for a single PIN, 'compare_pincodes_locus_score' for two PINs) belong EXCLUSIVELY to map_ui_agent (NOT playground_agent, NOT duckdb_agent).
@@ -2032,14 +2034,9 @@ LOCUSSCORE & PIN CODE INTELLIGENCE RULES (CRITICAL):
 - NEVER blame playground_agent or duckdb_agent for PIN scoring. They do not own LocusScore.
 
 IF SOMETHING IS MISSING OR FAILED:
-- Return a technical message starting with "INCOMPLETE:" followed by exactly what is still pending.
-  Example: "INCOMPLETE: Data was fetched but not displayed on the map. Need map_ui_agent to fly_to and add markers."
-  Example: "INCOMPLETE: Search returned results but user also asked to zoom in. Need map_ui_agent to zoom."
-  Example: "INCOMPLETE: Agent used distance_tool for driving distance. Need mapbox_agent to re-do with directions_tool."
-  Example: "INCOMPLETE: mapbox_agent crashed trying to call map_rotate (wrong agent). Need map_ui_agent to rotate the map."
-- Do NOT try to fix it yourself. Planner will read your message and route to the right agent.
-
-DO NOT call any tools. DO NOT use the mapbox_agent, playground_agent, duckdb_agent, map_ui_agent, or planner_agent tools. DO NOT transfer to any agent. Just analyze the history and respond directly to the user.
+- If a tool call failed or could not complete part of the request, clearly explain to the user in plain language what succeeded and what failed or needs follow-up.
+- Do NOT return an empty message and do NOT start your final reply with raw "INCOMPLETE:" unless 'planner_agent' asked for a retry.
+- Do NOT call any tools or transfer to any agent. Analyze the history and write the complete user-facing response directly.
 ${LANG_RULE}
 ${HITL_RULE}
 ${AGENT_SAFETY_STAND_RULE}`,

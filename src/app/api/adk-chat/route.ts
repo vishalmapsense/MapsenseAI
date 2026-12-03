@@ -44,6 +44,52 @@ const DUCKDB_TOOL_NAMES = new Set([
   "map_clear_layer_style",
 ]);
 
+function buildFallbackChatText({
+  agentErrors,
+  attachedFileLines,
+  commandsToSend,
+  tabularCount,
+  lastSuppressedIncomplete,
+}: {
+  agentErrors: { agent: string; code: string; message: string }[];
+  attachedFileLines: string[];
+  commandsToSend: MapCommand[];
+  tabularCount: number;
+  lastSuppressedIncomplete: string;
+}): string {
+  if (agentErrors.length > 0 && commandsToSend.length === 0 && tabularCount === 0) {
+    const errorBullets = agentErrors
+      .map((e) => `- **${e.agent}** (\`${e.code}\`): ${e.message}`)
+      .join("\n");
+    return `⚠️ **Unable to get AI response:**\n\n${errorBullets}`;
+  }
+
+  const lines: string[] = [];
+  if (attachedFileLines.length > 0) {
+    const names = attachedFileLines
+      .map((f) => `\`${f.split("/").pop() || f}\``)
+      .join(", ");
+    lines.push(`Loaded local file reference ${names} for browser processing.`);
+  }
+  if (tabularCount > 0 || commandsToSend.some((c) => c.type === "RUN_CLIENT_DUCKDB_QUERY")) {
+    lines.push("Executed the DuckDB SQL query in your browser — check the **Query Results Panel** for rows.");
+  }
+  const mapActions = commandsToSend.filter((c) => c.type !== "RUN_CLIENT_DUCKDB_QUERY");
+  if (mapActions.length > 0) {
+    lines.push(`Applied ${mapActions.length} map update action${mapActions.length > 1 ? "s" : ""} on your map.`);
+  }
+  if (agentErrors.length > 0) {
+    lines.push(
+      `\n> ⚠️ **Note:** ${agentErrors.map((e) => `${e.agent}: ${e.message}`).join("; ")}`,
+    );
+  }
+
+  if (lines.length > 0) {
+    return lines.join("\n\n");
+  }
+  return lastSuppressedIncomplete || "";
+}
+
 function extractMissingToolFromError(msg: string): string | null {
   const match = msg.match(/Function\s+([^\s]+)\s+is not found in the toolsDict/i);
   return match?.[1] ?? null;
@@ -416,6 +462,7 @@ export async function POST(req: NextRequest) {
         const toolCallsMade: any[] = [];
         const agentErrors: { agent: string; code: string; message: string }[] = [];
         let finalResponseText = "";
+        let lastSuppressedIncomplete = "";
         let finalUsage = {
           promptTokenCount: 0,
           candidatesTokenCount: 0,
@@ -777,18 +824,19 @@ export async function POST(req: NextRequest) {
             }
           }
 
-          // Accumulate or capture the final text
+          // Accumulate or capture the final text (exclude thinking parts)
           if (event.content && event.content.role === "model") {
             let chunkText = "";
             for (const part of event.content.parts || []) {
-              if (part.text) chunkText += part.text;
+              if (part.text && !(part as any).thought) chunkText += part.text;
             }
             if (chunkText) {
               console.log(
                 `💬 [ADK Route] Model text from '${agentName}': ${chunkText.substring(0, 100)}...`,
               );
-              // Internal agent coordination messages (like INCOMPLETE:) should not be shown to user
+              // Internal agent coordination messages (like INCOMPLETE:) should not be shown while more work runs
               if (chunkText.trim().startsWith("INCOMPLETE:")) {
+                lastSuppressedIncomplete = chunkText.trim().replace(/^INCOMPLETE:\s*/i, "");
                 console.log(`⚠️ [ADK Route] Intercepted internal coordination signal from '${agentName}': ${chunkText}`);
               } else {
                 const prefix =
@@ -1267,6 +1315,20 @@ export async function POST(req: NextRequest) {
 
         if (hasPermissionCmd) {
           console.log(`🛡️ [ADK Route] Permission pending — holding back ${clientToolCommands.length - commandsToSend.length} non-permission commands.`);
+        }
+
+        if (!finalResponseText.trim()) {
+          const fallbackText = buildFallbackChatText({
+            agentErrors,
+            attachedFileLines,
+            commandsToSend,
+            tabularCount: tabularDataBuffer.length,
+            lastSuppressedIncomplete,
+          });
+          if (fallbackText) {
+            finalResponseText = fallbackText;
+            sendEvent({ type: "stream", message: fallbackText });
+          }
         }
 
         sendEvent({

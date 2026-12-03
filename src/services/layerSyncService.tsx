@@ -74,7 +74,7 @@ export async function fetchSessionLayers(sessionId: string): Promise<any[]> {
 }
 
 import { toast } from "sonner";
-import { Layers } from "lucide-react";
+import { Layers, Loader2, CheckCircle2, AlertCircle } from "lucide-react";
 
 /**
  * Safe coordinate decimation for dense polygon/line rings to keep GeoJSON
@@ -176,6 +176,322 @@ function optimizeGeoJsonForStorage(geojson: any, precision: number = 5): any {
   }
 }
 
+function formatPayloadSize(bytes: number): string {
+  return bytes < 1024 * 1024
+    ? `${(bytes / 1024).toFixed(1)} KB`
+    : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function renderLayerSaveToast(
+  toastId: string,
+  {
+    layerName,
+    sizeLabel,
+    progress,
+    status,
+    errorMessage,
+  }: {
+    layerName: string;
+    sizeLabel: string;
+    progress: number;
+    status: "loading" | "success" | "error";
+    errorMessage?: string;
+  }
+) {
+  const clampedProgress = Math.max(0, Math.min(100, Math.round(progress)));
+  const duration =
+    status === "loading" ? Infinity : status === "success" ? 3000 : 5000;
+
+  toast.custom(
+    () => (
+      <div className="w-[340px] sm:w-[370px] rounded-xl border border-border bg-popover text-popover-foreground px-3.5 py-2.5 shadow-lg font-sans">
+        <div className="flex items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            {status === "loading" && (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-primary shrink-0" />
+            )}
+            {status === "success" && (
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+            )}
+            {status === "error" && (
+              <AlertCircle className="w-3.5 h-3.5 text-destructive shrink-0" />
+            )}
+            <span
+              className="text-xs font-medium truncate"
+              title={status === "error" ? errorMessage : layerName}
+            >
+              {status === "loading" && `Saving "${layerName}" (${sizeLabel})...`}
+              {status === "success" && `"${layerName}" saved successfully`}
+              {status === "error" && errorMessage}
+            </span>
+          </div>
+          {status !== "error" && (
+            <span
+              className={`text-[11px] font-mono tabular-nums font-medium shrink-0 ${
+                status === "success" ? "text-emerald-500" : "text-muted-foreground"
+              }`}
+            >
+              {clampedProgress}%
+            </span>
+          )}
+        </div>
+        <div className="mt-2 w-full h-[2px] rounded-full bg-muted overflow-hidden">
+          <div
+            className={`h-full rounded-full transition-all duration-150 ease-out ${
+              status === "success"
+                ? "bg-emerald-500"
+                : status === "error"
+                  ? "bg-destructive"
+                  : "bg-primary"
+            }`}
+            style={{ width: `${status === "error" ? 100 : clampedProgress}%` }}
+          />
+        </div>
+      </div>
+    ),
+    {
+      id: toastId,
+      duration,
+    }
+  );
+}
+
+const DIRECT_STORAGE_THRESHOLD_BYTES = 2 * 1024 * 1024; // 2 MB: bypass SSR/Lambda limits via direct Storage upload
+
+function parseResponseError(rawText: string, status: number): string {
+  try {
+    const parsed = JSON.parse(rawText || "{}");
+    if (parsed?.error) return String(parsed.error);
+    if (parsed?.message) return String(parsed.message);
+  } catch {
+    // ignore JSON parse failure
+  }
+  return `HTTP ${status}`;
+}
+
+function sendXhrWithProgress({
+  method,
+  url,
+  body,
+  headers,
+  minPct,
+  maxUploadPct,
+  maxWaitPct,
+  onProgress,
+}: {
+  method: "POST" | "PUT";
+  url: string;
+  body: string;
+  headers: Record<string, string>;
+  minPct: number;
+  maxUploadPct: number;
+  maxWaitPct: number;
+  onProgress?: (pct: number) => void;
+}): Promise<any> {
+  if (typeof XMLHttpRequest === "undefined") {
+    return (async () => {
+      onProgress?.(Math.round((minPct + maxUploadPct) / 2));
+      const res = await fetch(url, { method, headers, body });
+      const text = await res.text().catch(() => "");
+      if (!res.ok) {
+        throw new Error(parseResponseError(text, res.status));
+      }
+      try {
+        return text ? JSON.parse(text) : {};
+      } catch {
+        return {};
+      }
+    })();
+  }
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let currentPct = minPct;
+    let serverTimer: ReturnType<typeof setInterval> | null = null;
+
+    const emit = (nextPct: number) => {
+      const clamped = Math.max(currentPct, Math.min(100, Math.round(nextPct)));
+      if (clamped !== currentPct || nextPct === minPct) {
+        currentPct = clamped;
+        onProgress?.(currentPct);
+      }
+    };
+
+    const stopTimer = () => {
+      if (serverTimer) {
+        clearInterval(serverTimer);
+        serverTimer = null;
+      }
+    };
+
+    onProgress?.(minPct);
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        const ratio = event.loaded / event.total;
+        emit(minPct + ratio * (maxUploadPct - minPct));
+      }
+    };
+
+    xhr.upload.onload = () => {
+      emit(maxUploadPct);
+      stopTimer();
+      serverTimer = setInterval(() => {
+        if (currentPct < maxWaitPct) {
+          const step = Math.max(1, Math.round((maxWaitPct - currentPct) * 0.2));
+          emit(Math.min(maxWaitPct, currentPct + step));
+        }
+      }, 180);
+    };
+
+    xhr.onload = () => {
+      stopTimer();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(xhr.responseText ? JSON.parse(xhr.responseText) : {});
+        } catch {
+          resolve({});
+        }
+        return;
+      }
+      reject(new Error(parseResponseError(xhr.responseText, xhr.status)));
+    };
+
+    xhr.onerror = () => {
+      stopTimer();
+      reject(new Error("Network error"));
+    };
+
+    xhr.onabort = () => {
+      stopTimer();
+      reject(new Error("Upload aborted"));
+    };
+
+    xhr.open(method, url, true);
+    for (const [k, v] of Object.entries(headers)) {
+      xhr.setRequestHeader(k, v);
+    }
+    xhr.send(body);
+  });
+}
+
+/**
+ * Uploads layers larger than 2 MB directly from the browser to Supabase Storage via signed URL,
+ * then writes a lightweight metadata pointer to `/api/adk-chat/sessions/[sessionId]/layers`.
+ */
+async function uploadLargeLayerViaSignedUrl(
+  sessionId: string,
+  layerIndex: number,
+  layerName: string,
+  optimizedJsonStr: string,
+  optimizedBytes: number,
+  onProgress?: (pct: number) => void
+): Promise<boolean> {
+  const endpoint = `/api/adk-chat/sessions/${sessionId}/layers`;
+  onProgress?.(5);
+
+  // Step 1: Obtain signed upload URL (tiny JSON payload)
+  const urlRes = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "createUploadUrl", layerIndex }),
+  });
+  const urlText = await urlRes.text().catch(() => "");
+  if (!urlRes.ok) {
+    throw new Error(parseResponseError(urlText, urlRes.status));
+  }
+  const { signedUrl, storagePath } = JSON.parse(urlText || "{}");
+  if (!signedUrl || !storagePath) {
+    throw new Error("Server did not return a signed Storage upload URL");
+  }
+
+  // Step 2: Stream large GeoJSON directly to Supabase Storage (bypasses Amplify/Lambda 6 MB cap)
+  const supabaseKey =
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  const uploadHeaders: Record<string, string> = {
+    "Content-Type": "application/json",
+    "x-upsert": "true",
+    ...(supabaseKey && supabaseKey !== "placeholder-key" ? { apikey: supabaseKey } : {}),
+  };
+
+  await sendXhrWithProgress({
+    method: "PUT",
+    url: signedUrl,
+    body: optimizedJsonStr,
+    headers: uploadHeaders,
+    minPct: 8,
+    maxUploadPct: 88,
+    maxWaitPct: 93,
+    onProgress,
+  });
+
+  // Step 3: Persist lightweight pointer record in session_layers
+  onProgress?.(95);
+  const pointerRes = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      layerIndex,
+      layerName,
+      geojson: {
+        _is_storage: true,
+        _storage_path: storagePath,
+        _size_bytes: optimizedBytes,
+        type: "FeatureCollection",
+        features: [],
+      },
+    }),
+  });
+  const pointerText = await pointerRes.text().catch(() => "");
+  if (!pointerRes.ok) {
+    throw new Error(parseResponseError(pointerText, pointerRes.status));
+  }
+
+  onProgress?.(100);
+  return true;
+}
+
+/**
+ * Uploads layer JSON payload while reporting combined client upload + server persistence progress.
+ * Layers > 2 MB upload directly to Supabase Storage via signed URL to avoid SSR/Lambda body caps.
+ */
+async function uploadLayerWithProgress(
+  sessionId: string,
+  layerIndex: number,
+  layerName: string,
+  optimized: any,
+  optimizedJsonStr: string,
+  optimizedBytes: number,
+  onProgress?: (pct: number) => void
+): Promise<boolean> {
+  if (optimizedBytes > DIRECT_STORAGE_THRESHOLD_BYTES) {
+    return uploadLargeLayerViaSignedUrl(
+      sessionId,
+      layerIndex,
+      layerName,
+      optimizedJsonStr,
+      optimizedBytes,
+      onProgress
+    );
+  }
+
+  const endpoint = `/api/adk-chat/sessions/${sessionId}/layers`;
+  const payload = JSON.stringify({ layerIndex, layerName, geojson: optimized });
+  await sendXhrWithProgress({
+    method: "POST",
+    url: endpoint,
+    body: payload,
+    headers: { "Content-Type": "application/json" },
+    minPct: 5,
+    maxUploadPct: 75,
+    maxWaitPct: 96,
+    onProgress,
+  });
+  onProgress?.(100);
+  return true;
+}
+
 /**
  * Save a single layer to Supabase.
  * Called AFTER the layer has been successfully rendered on the map.
@@ -196,11 +512,7 @@ export async function saveLayer(
 
   // Measure raw payload size in UTF-8 bytes
   const rawBytes = new TextEncoder().encode(JSON.stringify(geojson)).length;
-  const rawSizeMb = (rawBytes / (1024 * 1024)).toFixed(1);
-  const formattedSize =
-    rawBytes < 1024 * 1024
-      ? `${(rawBytes / 1024).toFixed(1)} KB`
-      : `${rawSizeMb} MB`;
+  const formattedSize = formatPayloadSize(rawBytes);
   const TEN_MB_BYTES = 10 * 1024 * 1024;
 
   // If raw payload > 10MB and user has not confirmed yet, ask via toast notification
@@ -262,71 +574,80 @@ export async function saveLayer(
 
   // Optimize coordinates (5 decimal places ~1m precision) + ring decimation if needed
   const optimized = optimizeGeoJsonForStorage(geojson, 5);
-  const payload = JSON.stringify({ layerIndex, layerName, geojson: optimized });
-  const sizeMb = (payload.length / (1024 * 1024)).toFixed(1);
+  const optimizedJsonStr = JSON.stringify(optimized);
+  const optimizedBytes = new TextEncoder().encode(optimizedJsonStr).length;
+  const payloadSizeLabel = formatPayloadSize(optimizedBytes);
 
   // Supabase Storage supports files up to 50 MB on the Free Tier.
-  // Layers larger than 3 MB are automatically offloaded to Supabase Storage by the backend.
+  // Layers larger than 2 MB upload directly to Supabase Storage via signed URL.
   const MAX_CLOUD_BYTES = 45 * 1024 * 1024;
-  if (payload.length > MAX_CLOUD_BYTES) {
+  if (optimizedBytes > MAX_CLOUD_BYTES) {
     console.warn(
-      `[LayerSync] Layer "${layerName}" is ${sizeMb} MB (> 45 MB storage limit). Keeping in session memory.`
+      `[LayerSync] Layer "${layerName}" is ${payloadSizeLabel} (> 45 MB storage limit). Keeping in session memory.`
     );
-    toast.info(`"${layerName}" (${sizeMb} MB) exceeds maximum cloud limit (45 MB). Kept in session memory.`, {
+    toast.info(`"${layerName}" (${payloadSizeLabel}) exceeds maximum cloud limit (45 MB). Kept in session memory.`, {
       duration: 6000,
     });
     return true;
   }
 
-  const savePromise = (async () => {
-    const res = await fetch(`/api/adk-chat/sessions/${sessionId}/layers`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: payload,
-    });
-    
-    if (!res.ok) {
-      const errorData = await res.json().catch(() => ({}));
-      const errorMessage = errorData.error || `HTTP ${res.status}`;
-      console.warn(`[LayerSync] Cloud save returned error for layer ${layerIndex} ("${layerName}"):`, errorMessage);
-      throw new Error(errorMessage);
-    }
-    
+  const toastId = `save-layer-${sessionId}-${layerIndex}-${Date.now()}`;
+  let lastProgress = 0;
+
+  const handleProgress = silent
+    ? undefined
+    : (pct: number) => {
+        lastProgress = pct;
+        renderLayerSaveToast(toastId, {
+          layerName,
+          sizeLabel: payloadSizeLabel,
+          progress: pct,
+          status: "loading",
+        });
+      };
+
+  try {
+    await uploadLayerWithProgress(
+      sessionId,
+      layerIndex,
+      layerName,
+      optimized,
+      optimizedJsonStr,
+      optimizedBytes,
+      handleProgress
+    );
     console.log(`[LayerSync] ✅ Saved layer ${layerIndex} ("${layerName}") for session ${sessionId}`);
-    return true;
-  })();
 
-  if (silent) {
-    try {
-      await savePromise;
-      return true;
-    } catch (err) {
-      console.warn(`[LayerSync] Silent save failed for "${layerName}":`, err);
-      return false;
+    if (!silent) {
+      renderLayerSaveToast(toastId, {
+        layerName,
+        sizeLabel: payloadSizeLabel,
+        progress: 100,
+        status: "success",
+      });
     }
-  }
+    return true;
+  } catch (err: any) {
+    const msg = err?.message || "";
+    console.warn(`[LayerSync] Cloud save failed for layer ${layerIndex} ("${layerName}"):`, msg);
 
-  toast.promise(savePromise, {
-    loading: `Saving "${layerName}" (${sizeMb} MB)...`,
-    success: `"${layerName}" saved successfully`,
-    error: (err: any) => {
-      const msg = err.message || "";
-      if (
+    if (!silent) {
+      const friendlyError =
         msg.includes("Bad Gateway") ||
         msg.includes("timeout") ||
         msg.includes("capacity") ||
         msg.includes("limit")
-      ) {
-        return `"${layerName}" exceeds cloud database limit. Safely kept in session.`;
-      }
-      return `Failed to save "${layerName}": ${msg || "Network error"}`;
-    },
-  });
+          ? `"${layerName}" exceeds cloud database limit. Safely kept in session.`
+          : `Failed to save "${layerName}": ${msg || "Network error"}`;
 
-  try {
-    await savePromise;
-    return true;
-  } catch (err) {
+      renderLayerSaveToast(toastId, {
+        layerName,
+        sizeLabel: payloadSizeLabel,
+        progress: lastProgress,
+        status: "error",
+        errorMessage: friendlyError,
+      });
+    }
     return false;
   }
 }
