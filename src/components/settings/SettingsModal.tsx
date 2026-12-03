@@ -18,11 +18,11 @@ import {
   User,
   Sun,
   Layout,
-  LogOut,
   Copy,
   Trash2,
   Database,
   Moon,
+  ShieldCheck,
 } from "lucide-react";
 import { useTheme } from "next-themes";
 import {
@@ -38,6 +38,7 @@ import { useChatStore, getRecentSharedSessions, type ChatSession } from "@/store
 import { Share2 } from "lucide-react";
 import { toast } from "sonner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AccountSettingsTab } from "./AccountSettingsTab";
 
 // ─── Provider Icons ───────────────────────────────────────────
 
@@ -309,7 +310,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
   const [cachedShares, setCachedShares] = useState<ChatSession[]>([]);
   const { selectedModelId, setSelectedModel } = useModelSettingsStore();
   const { layout, setLayout } = useSidebarStore();
-  const { user, signOut } = useAuthStore();
+  const { user, accountProfile } = useAuthStore();
   const { theme, setTheme } = useTheme();
   const { mySharedSessions, fetchMySharedSessions, toggleShareStatus, deleteSharedSession, sessions, clearSharedSessionCache } = useChatStore();
 
@@ -424,6 +425,13 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                       >
                         <Icon className="w-4 h-4" />
                         <span className="whitespace-nowrap">{item.label}</span>
+                        {item.id === "account" && accountProfile?.isAdmin && (
+                          <ShieldCheck
+                            className={`w-3.5 h-3.5 ml-auto shrink-0 ${
+                              isActive ? "text-white" : "text-blue-500"
+                            }`}
+                          />
+                        )}
                       </button>
                     );
                   })}
@@ -824,38 +832,8 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                         animate={{ opacity: 1, y: 0 }}
                         exit={{ opacity: 0 }}
                         transition={{ duration: 0.15 }}
-                        className="flex flex-col gap-4"
                       >
-                        <div className="bg-zinc-50 dark:bg-zinc-900/50 rounded-xl border border-zinc-200 dark:border-zinc-800 p-4 flex items-center justify-between gap-4">
-                          <div className="flex items-center gap-3">
-                            <div className="w-10 h-10 rounded-full bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center text-blue-600 dark:text-blue-400 font-semibold text-sm shrink-0 overflow-hidden shadow-sm">
-                              {(user?.user_metadata?.avatar_url || user?.user_metadata?.picture) ? (
-                                <img src={user.user_metadata.avatar_url || user.user_metadata.picture} referrerPolicy="no-referrer" alt="Avatar" className="w-full h-full object-cover" />
-                              ) : (
-                                (user?.email || "U").charAt(0).toUpperCase()
-                              )}
-                            </div>
-                            <div className="flex flex-col">
-                              <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                                {user?.user_metadata?.full_name || user?.email?.split('@')[0] || "User"}
-                              </span>
-                              <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                                {user?.email || "No email available"}
-                              </span>
-                            </div>
-                          </div>
-                          
-                          <button
-                            onClick={() => {
-                              signOut();
-                              onClose();
-                            }}
-                            className="flex items-center gap-1.5 px-3 py-1.5 bg-red-50 hover:bg-red-100 dark:bg-red-500/10 dark:hover:bg-red-500/20 text-red-600 dark:text-red-400 text-xs font-medium rounded-md transition-colors border border-red-200 dark:border-red-900/50"
-                          >
-                            <LogOut className="w-3.5 h-3.5" />
-                            Sign Out
-                          </button>
-                        </div>
+                        <AccountSettingsTab onCloseModal={onClose} />
                       </motion.div>
                     )}
 

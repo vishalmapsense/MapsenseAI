@@ -1,6 +1,12 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@/utils/supabase/server'
 import { cookies, headers } from 'next/headers'
+import {
+  createAdminClient,
+  ensureBootstrapAdminMetadata,
+  isUserSuspended,
+  syncAuthUserToProfile,
+} from '@/utils/supabase/admin'
 
 export async function GET(request: Request) {
   const requestUrl = new URL(request.url)
@@ -29,9 +35,24 @@ export async function GET(request: Request) {
   if (code) {
     const cookieStore = await cookies()
     const supabase = createClient(cookieStore)
-    const { error } = await supabase.auth.exchangeCodeForSession(code)
+    const { data, error } = await supabase.auth.exchangeCodeForSession(code)
     
     if (!error) {
+      if (data?.user) {
+        if (isUserSuspended(data.user)) {
+          await supabase.auth.signOut().catch(() => {})
+          return NextResponse.redirect(`${origin}/?error=account-suspended`)
+        }
+        const adminClient = createAdminClient()
+        if (adminClient) {
+          try {
+            const promoted = await ensureBootstrapAdminMetadata(adminClient, data.user)
+            await syncAuthUserToProfile(adminClient, promoted)
+          } catch (syncErr) {
+            console.warn('[Auth Callback] Profile sync warning:', syncErr)
+          }
+        }
+      }
       // Return to the specified URL or fallback to the root
       return NextResponse.redirect(`${origin}${next}`)
     } else {
