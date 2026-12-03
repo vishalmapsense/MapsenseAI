@@ -7,7 +7,7 @@ frontend:
     build:
       commands:
         - rm -f .env.production && touch .env.production
-        - env | grep -E '^(MAPBOX_|PLAYG_|GEMINI_|GOOGLE_|BACKEND_|ADK_|NEXT_PUBLIC_)[A-Za-z0-9_]*=|^(BEARER_TOKEN|REDIS_URL|DUCKDB_INSTANCE_PATH)=' >> .env.production || true
+        - env | grep -E '^(MAPBOX_|PLAYG_|GEMINI_|GOOGLE_|BACKEND_|ADK_|SUPABASE_|ADMIN_|NEXT_PUBLIC_)[A-Za-z0-9_]*=|^(BEARER_TOKEN|REDIS_URL|DUCKDB_INSTANCE_PATH)=' >> .env.production || true
         - wc -l .env.production
         - npm run build
   artifacts:
