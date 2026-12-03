@@ -37,6 +37,7 @@ import { useAuthStore } from "@/stores/useAuthStore";
 import { useChatStore, getRecentSharedSessions, type ChatSession } from "@/stores/useChatStore";
 import { Share2 } from "lucide-react";
 import { toast } from "sonner";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 // ─── Provider Icons ───────────────────────────────────────────
 
@@ -110,10 +111,12 @@ function ApiKeyInput({
   provider,
   label,
   docUrl,
+  disabled = false,
 }: {
   provider: ModelProvider;
   label: string;
   docUrl: string;
+  disabled?: boolean;
 }) {
   const { apiKeys, setApiKey } = useModelSettingsStore();
   const [visible, setVisible] = useState(false);
@@ -122,13 +125,14 @@ function ApiKeyInput({
 
   const handleSave = useCallback(
     (newVal: string) => {
+      if (disabled) return;
       setApiKey(provider, newVal);
       if (newVal) {
         setSaved(true);
         setTimeout(() => setSaved(false), 2000);
       }
     },
-    [provider, setApiKey]
+    [disabled, provider, setApiKey]
   );
 
   return (
@@ -137,10 +141,17 @@ function ApiKeyInput({
         <label className="text-xs font-medium text-zinc-500 dark:text-zinc-400">{label}</label>
         {docUrl && (
           <a
-            href={docUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="flex items-center gap-1 text-[11px] text-blue-500 hover:text-blue-600 dark:text-blue-400 dark:hover:text-blue-300 transition-colors"
+            href={disabled ? undefined : docUrl}
+            target={disabled ? undefined : "_blank"}
+            rel={disabled ? undefined : "noopener noreferrer"}
+            aria-disabled={disabled ? "true" : undefined}
+            tabIndex={disabled ? -1 : undefined}
+            onClick={disabled ? (e) => e.preventDefault() : undefined}
+            className={`flex items-center gap-1 text-[11px] transition-colors ${
+              disabled
+                ? "text-zinc-400 dark:text-zinc-600 pointer-events-none"
+                : "text-blue-500 hover:text-blue-600 dark:text-blue-400 dark:hover:text-blue-300"
+            }`}
           >
             Get API Key <ExternalLink className="w-3 h-3" />
           </a>
@@ -148,15 +159,23 @@ function ApiKeyInput({
       </div>
       <div className="relative">
         <input
-          type={visible ? "text" : "password"}
+          type={visible && !disabled ? "text" : "password"}
           value={value}
+          disabled={disabled}
+          readOnly={disabled}
+          aria-disabled={disabled ? "true" : undefined}
+          tabIndex={disabled ? -1 : undefined}
           onChange={(e) => handleSave(e.target.value)}
-          placeholder={`sk-...`}
-          className="w-full bg-white dark:bg-zinc-900/80 border border-zinc-200 dark:border-zinc-700/60 rounded-lg px-3 py-2 pr-20 text-sm text-zinc-900 dark:text-zinc-200 placeholder:text-zinc-400 dark:placeholder:text-zinc-600 focus:outline-none focus:border-blue-500/60 focus:bg-zinc-50 dark:focus:bg-zinc-900 transition-all"
+          placeholder={disabled ? "Coming soon..." : "sk-..."}
+          className={`w-full bg-white dark:bg-zinc-900/80 border border-zinc-200 dark:border-zinc-700/60 rounded-lg px-3 py-2 pr-20 text-sm text-zinc-900 dark:text-zinc-200 placeholder:text-zinc-400 dark:placeholder:text-zinc-600 transition-all ${
+            disabled
+              ? "cursor-not-allowed pointer-events-none opacity-60 bg-zinc-100 dark:bg-zinc-900/40"
+              : "focus:outline-none focus:border-blue-500/60 focus:bg-zinc-50 dark:focus:bg-zinc-900"
+          }`}
         />
         <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
           <AnimatePresence mode="wait">
-            {saved && (
+            {saved && !disabled && (
               <motion.div
                 key="saved"
                 initial={{ opacity: 0, scale: 0.8 }}
@@ -169,10 +188,20 @@ function ApiKeyInput({
             )}
           </AnimatePresence>
           <button
-            onClick={() => setVisible((v) => !v)}
-            className="text-zinc-400 hover:text-zinc-600 dark:text-zinc-500 dark:hover:text-zinc-300 transition-colors p-0.5"
+            type="button"
+            disabled={disabled}
+            aria-disabled={disabled ? "true" : undefined}
+            tabIndex={disabled ? -1 : undefined}
+            onClick={() => {
+              if (!disabled) setVisible((v) => !v);
+            }}
+            className={`p-0.5 transition-colors ${
+              disabled
+                ? "text-zinc-400 dark:text-zinc-600 pointer-events-none opacity-60"
+                : "text-zinc-400 hover:text-zinc-600 dark:text-zinc-500 dark:hover:text-zinc-300"
+            }`}
           >
-            {visible ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            {visible && !disabled ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
           </button>
         </div>
       </div>
@@ -537,16 +566,33 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                               (m) => m.provider === provider && m.requiresApiKey
                             );
                             const sampleModel = providerModels[0];
-                            return (
-                              <div key={provider} className="p-4 rounded-xl border border-zinc-200 dark:border-zinc-800/60 bg-zinc-50/50 dark:bg-zinc-900/30">
+                            const isInactive = provider !== "google";
+                            const providerTitle =
+                              provider === "openai"
+                                ? "OpenAI"
+                                : provider === "anthropic"
+                                ? "Anthropic"
+                                : provider === "google"
+                                ? "Google AI Studio"
+                                : provider.charAt(0).toUpperCase() + provider.slice(1);
+
+                            const cardContent = (
+                              <>
                                 <div className="flex items-center gap-3 mb-4">
-                                  <div className={`w-8 h-8 rounded-lg bg-gradient-to-br ${PROVIDER_COLORS[provider]} flex items-center justify-center text-white`}>
+                                  <div className={`w-8 h-8 rounded-lg bg-gradient-to-br ${PROVIDER_COLORS[provider]} flex items-center justify-center text-white shrink-0`}>
                                     <ProviderIcon provider={provider} className="w-5 h-5" />
                                   </div>
-                                  <div>
-                                    <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-200 capitalize">
-                                      {provider === "openai" ? "OpenAI" : provider === "anthropic" ? "Anthropic" : provider === "google" ? "Google AI Studio" : provider.charAt(0).toUpperCase() + provider.slice(1)}
-                                    </p>
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-200 capitalize">
+                                        {providerTitle}
+                                      </p>
+                                      {isInactive && (
+                                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-zinc-100 text-zinc-500 border border-zinc-200 dark:bg-zinc-800 dark:text-zinc-400 dark:border-zinc-700">
+                                          Coming Soon
+                                        </span>
+                                      )}
+                                    </div>
                                     <p className="text-xs text-zinc-500 dark:text-zinc-400">
                                       Supports: {providerModels.map((m) => m.name).join(", ")}
                                     </p>
@@ -556,38 +602,89 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                                   provider={provider}
                                   label={sampleModel?.apiKeyLabel ?? `${provider} API Key`}
                                   docUrl={PROVIDER_API_KEY_URLS[provider]}
+                                  disabled={isInactive}
                                 />
-                              </div>
+                              </>
+                            );
+
+                            if (!isInactive) {
+                              return (
+                                <div
+                                  key={provider}
+                                  className="p-4 rounded-xl border border-zinc-200 dark:border-zinc-800/60 bg-zinc-50/50 dark:bg-zinc-900/30"
+                                >
+                                  {cardContent}
+                                </div>
+                              );
+                            }
+
+                            return (
+                              <Tooltip key={provider}>
+                                <TooltipTrigger
+                                  render={
+                                    <div
+                                      aria-disabled="true"
+                                      className="p-4 rounded-xl border border-zinc-200 dark:border-zinc-800/60 bg-zinc-50/50 dark:bg-zinc-900/30 opacity-55 grayscale-[40%] cursor-not-allowed select-none"
+                                    />
+                                  }
+                                >
+                                  {cardContent}
+                                </TooltipTrigger>
+                                <TooltipContent side="top" className="text-[11px] font-medium">
+                                  These features will be coming soon
+                                </TooltipContent>
+                              </Tooltip>
                             );
                           })}
 
-                          <div className="p-4 rounded-xl border border-zinc-200 dark:border-zinc-800/60 bg-zinc-50/50 dark:bg-zinc-900/30">
-                            <div className="flex items-center gap-3 mb-4">
-                              <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-gray-500 to-gray-700 flex items-center justify-center text-white">
-                                <ProviderIcon provider="ollama" className="w-5 h-5" />
-                              </div>
-                              <div>
-                                <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-200">Ollama (Local)</p>
-                                <p className="text-xs text-zinc-500 dark:text-zinc-400">Completely free! No API key required.</p>
-                              </div>
-                            </div>
-                            <div className="space-y-1.5">
-                              <label className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Ollama Base URL</label>
-                              <input
-                                type="text"
-                                defaultValue="http://localhost:11434"
-                                className="w-full bg-white dark:bg-zinc-900/80 border border-zinc-200 dark:border-zinc-700/60 rounded-lg px-3 py-2 text-sm text-zinc-900 dark:text-zinc-200 focus:outline-none focus:border-blue-500/60 transition-all"
-                              />
-                            </div>
-                            <a
-                              href="https://ollama.com"
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="flex items-center gap-1 text-[11px] text-blue-500 hover:text-blue-600 dark:text-blue-400 dark:hover:text-blue-300 transition-colors mt-3"
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <div
+                                  aria-disabled="true"
+                                  className="p-4 rounded-xl border border-zinc-200 dark:border-zinc-800/60 bg-zinc-50/50 dark:bg-zinc-900/30 opacity-55 grayscale-[40%] cursor-not-allowed select-none"
+                                />
+                              }
                             >
-                              Install Ollama → ollama.com <ExternalLink className="w-3 h-3" />
-                            </a>
-                          </div>
+                              <div className="flex items-center gap-3 mb-4">
+                                <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-gray-500 to-gray-700 flex items-center justify-center text-white shrink-0">
+                                  <ProviderIcon provider="ollama" className="w-5 h-5" />
+                                </div>
+                                <div>
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-200">Ollama (Local)</p>
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-zinc-100 text-zinc-500 border border-zinc-200 dark:bg-zinc-800 dark:text-zinc-400 dark:border-zinc-700">
+                                      Coming Soon
+                                    </span>
+                                  </div>
+                                  <p className="text-xs text-zinc-500 dark:text-zinc-400">Completely free! No API key required.</p>
+                                </div>
+                              </div>
+                              <div className="space-y-1.5">
+                                <label className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Ollama Base URL</label>
+                                <input
+                                  type="text"
+                                  defaultValue="http://localhost:11434"
+                                  disabled
+                                  readOnly
+                                  aria-disabled="true"
+                                  tabIndex={-1}
+                                  className="w-full bg-zinc-100 dark:bg-zinc-900/40 border border-zinc-200 dark:border-zinc-700/60 rounded-lg px-3 py-2 text-sm text-zinc-900 dark:text-zinc-200 opacity-60 cursor-not-allowed pointer-events-none transition-all"
+                                />
+                              </div>
+                              <a
+                                aria-disabled="true"
+                                tabIndex={-1}
+                                onClick={(e) => e.preventDefault()}
+                                className="flex items-center gap-1 text-[11px] text-zinc-400 dark:text-zinc-600 pointer-events-none transition-colors mt-3"
+                              >
+                                Install Ollama → ollama.com <ExternalLink className="w-3 h-3" />
+                              </a>
+                            </TooltipTrigger>
+                            <TooltipContent side="top" className="text-[11px] font-medium">
+                              These features will be coming soon
+                            </TooltipContent>
+                          </Tooltip>
                         </div>
                       </motion.div>
                     )}
