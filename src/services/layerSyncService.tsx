@@ -26,7 +26,98 @@ const layerCache: Record<string, any[]> = {};
  * Manually populate the layer cache (useful for shared sessions).
  */
 export function setSessionLayersCache(sessionId: string, layers: any[]) {
-  layerCache[sessionId] = layers;
+  layerCache[sessionId] = layers.filter(Boolean);
+}
+
+/**
+ * Invalidate cached layers for a session so the next fetch reads fresh data from Supabase.
+ */
+export function invalidateSessionLayerCache(sessionId: string) {
+  delete layerCache[sessionId];
+}
+
+/**
+ * Hydrate any storage-backed layers (`_is_storage: true` + `_storage_signed_url`)
+ * directly in the browser from Supabase Storage, preserving layer metadata.
+ * Skips failed storage pointers instead of returning empty `features: []` stubs.
+ */
+export async function hydrateStorageLayers(
+  rawLayers: any[]
+): Promise<{ layers: any[]; hadError: boolean }> {
+  let hadError = false;
+
+  const resolved = await Promise.all(
+    (rawLayers || []).map(async (item: any) => {
+      if (!item) return null;
+
+      const isWrappedRow =
+        typeof item === "object" &&
+        "geojson" in item &&
+        item.geojson &&
+        typeof item.geojson === "object";
+      const gj = isWrappedRow ? item.geojson : item;
+      if (!gj || typeof gj !== "object") return null;
+
+      const rowId = isWrappedRow ? item.id : undefined;
+      const rowName = isWrappedRow ? item.layer_name : undefined;
+
+      if (gj._is_storage) {
+        if (gj._storage_error || !gj._storage_signed_url) {
+          hadError = true;
+          console.warn(
+            `[LayerSync] Storage layer "${rowName || gj._layerName || "Layer"}" could not be resolved:`,
+            gj._storage_error || "Missing signed download URL"
+          );
+          return null;
+        }
+
+        try {
+          const storageRes = await fetch(gj._storage_signed_url);
+          if (!storageRes.ok) {
+            throw new Error(`Storage HTTP ${storageRes.status}`);
+          }
+          const downloaded = await storageRes.json();
+          if (!downloaded || typeof downloaded !== "object") {
+            throw new Error("Invalid JSON returned from Storage");
+          }
+
+          if (!downloaded._layerId && (gj._layerId || rowId)) {
+            downloaded._layerId = gj._layerId || rowId;
+          }
+          if (!downloaded._layerName && (gj._layerName || rowName)) {
+            downloaded._layerName = gj._layerName || rowName;
+          }
+          if (!downloaded._layerStyle && gj._layerStyle) {
+            downloaded._layerStyle = gj._layerStyle;
+          }
+          if (!downloaded._layerType && gj._layerType) {
+            downloaded._layerType = gj._layerType;
+          }
+          if (!downloaded._layerConfig && gj._layerConfig) {
+            downloaded._layerConfig = gj._layerConfig;
+          }
+          return downloaded;
+        } catch (err: any) {
+          hadError = true;
+          console.warn(
+            `[LayerSync] Failed to download storage layer "${rowName || gj._layerName || "Layer"}":`,
+            err?.message || err
+          );
+          return null;
+        }
+      }
+
+      const layerCopy = { ...gj };
+      if (!layerCopy._layerId && rowId) layerCopy._layerId = rowId;
+      if (!layerCopy._layerName && rowName) layerCopy._layerName = rowName;
+      return layerCopy;
+    })
+  );
+
+  return {
+    layers: resolved.filter(Boolean),
+    hadError,
+  };
 }
 
 /**
@@ -34,9 +125,12 @@ export function setSessionLayersCache(sessionId: string, layers: any[]) {
  * Returns GeoJSON objects in layer_index order (ready for setMapFeatures).
  * Uses an in-memory cache to return layers instantly if already fetched.
  */
-export async function fetchSessionLayers(sessionId: string): Promise<any[]> {
-  // Check cache first
-  if (layerCache[sessionId]) {
+export async function fetchSessionLayers(
+  sessionId: string,
+  options?: { forceRefresh?: boolean }
+): Promise<any[]> {
+  // Check cache first unless a fresh read was requested
+  if (!options?.forceRefresh && layerCache[sessionId]) {
     console.log(`[LayerSync] ⚡ Serving ${layerCache[sessionId].length} layers from cache for session ${sessionId}`);
     return layerCache[sessionId];
   }
@@ -48,22 +142,21 @@ export async function fetchSessionLayers(sessionId: string): Promise<any[]> {
   }
 
   try {
-    const res = await fetch(`/api/adk-chat/sessions/${sessionId}/layers`);
+    const res = await fetch(`/api/adk-chat/sessions/${sessionId}/layers`, {
+      cache: "no-store",
+    });
     if (!res.ok) {
       console.warn(`[LayerSync] Failed to fetch layers for session ${sessionId}:`, res.status);
       return [];
     }
     const data = await res.json();
     if (data.success && Array.isArray(data.layers)) {
-      // Return just the geojson data, ordered by layer_index, preserving layer metadata
-      const geojsonData = data.layers.map((l: PersistedLayer) => {
-        const gj = l.geojson || {};
-        if (!gj._layerId) gj._layerId = l.id;
-        if (!gj._layerName && l.layer_name) gj._layerName = l.layer_name;
-        return gj;
-      });
-      // Store in cache
-      layerCache[sessionId] = geojsonData;
+      const { layers: geojsonData, hadError } = await hydrateStorageLayers(data.layers);
+      if (!hadError) {
+        layerCache[sessionId] = geojsonData;
+      } else {
+        delete layerCache[sessionId];
+      }
       return geojsonData;
     }
     return [];
@@ -383,6 +476,7 @@ async function uploadLargeLayerViaSignedUrl(
   sessionId: string,
   layerIndex: number,
   layerName: string,
+  optimized: any,
   optimizedJsonStr: string,
   optimizedBytes: number,
   onProgress?: (pct: number) => void
@@ -438,6 +532,10 @@ async function uploadLargeLayerViaSignedUrl(
         _is_storage: true,
         _storage_path: storagePath,
         _size_bytes: optimizedBytes,
+        ...(optimized?._layerName ? { _layerName: optimized._layerName } : {}),
+        ...(optimized?._layerStyle ? { _layerStyle: optimized._layerStyle } : {}),
+        ...(optimized?._layerType ? { _layerType: optimized._layerType } : {}),
+        ...(optimized?._layerConfig ? { _layerConfig: optimized._layerConfig } : {}),
         type: "FeatureCollection",
         features: [],
       },
@@ -470,6 +568,7 @@ async function uploadLayerWithProgress(
       sessionId,
       layerIndex,
       layerName,
+      optimized,
       optimizedJsonStr,
       optimizedBytes,
       onProgress
@@ -506,9 +605,12 @@ export async function saveLayer(
   forceSave: boolean = false,
   silent: boolean = false
 ): Promise<boolean> {
-  // Always update in-memory cache immediately so layer persists across UI re-renders
-  if (!layerCache[sessionId]) layerCache[sessionId] = [];
-  layerCache[sessionId][layerIndex] = geojson;
+  // Update existing dense cache in place; avoid creating partial or sparse cache arrays
+  if (layerCache[sessionId] && layerIndex <= layerCache[sessionId].length) {
+    layerCache[sessionId][layerIndex] = geojson;
+  } else if (layerCache[sessionId]) {
+    delete layerCache[sessionId];
+  }
 
   // Measure raw payload size in UTF-8 bytes
   const rawBytes = new TextEncoder().encode(JSON.stringify(geojson)).length;
@@ -630,6 +732,7 @@ export async function saveLayer(
   } catch (err: any) {
     const msg = err?.message || "";
     console.warn(`[LayerSync] Cloud save failed for layer ${layerIndex} ("${layerName}"):`, msg);
+    delete layerCache[sessionId];
 
     if (!silent) {
       const friendlyError =

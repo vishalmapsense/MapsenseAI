@@ -879,13 +879,20 @@ export const executeClientCommands = async (
                     rowCount: newFeatures.length,
                   },
                 };
+                const currentMapLayers = useMapStore.getState().mapFeatures;
+                const newIndex = currentMapLayers.length;
                 useMapStore
                   .getState()
                   .setMapFeatures([
-                    ...useMapStore.getState().mapFeatures,
+                    ...currentMapLayers,
                     featureCol,
                   ]);
                 useMapStore.getState().triggerZoomToFit();
+                if (sessionId) {
+                  saveLayer(sessionId, newIndex, title, featureCol).catch((e) =>
+                    console.error("[MapExecutor] Failed to persist DuckDB map layer to Supabase:", e),
+                  );
+                }
                 console.log(
                   `🦆 [MapExecutor] Applied ${newFeatures.length} filtered features directly to map as new layer.`,
                 );

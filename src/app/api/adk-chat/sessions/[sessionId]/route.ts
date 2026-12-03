@@ -82,10 +82,11 @@ export async function DELETE(
     }
     
     const userId = user.email || user.id;
+    const userIds = [user.email, user.id].filter(Boolean) as string[];
 
     // Clean up any files stored in Supabase Storage
     try {
-      let query = supabase.from("session_layers").select("geojson").eq("user_id", userId);
+      let query = supabase.from("session_layers").select("geojson").in("user_id", userIds);
       if (sessionId !== "all") {
         query = query.eq("session_id", sessionId);
       }
@@ -107,11 +108,10 @@ export async function DELETE(
       const { error: layerDeleteError } = await supabase
         .from("session_layers")
         .delete()
-        .eq("user_id", userId);
+        .in("user_id", userIds);
       if (layerDeleteError) console.error("Failed to delete all session layers:", layerDeleteError);
 
       // Fetch all sessions to delete them individually (ADK does not provide deleteAll)
-      const userIds = [user.email, user.id].filter(Boolean) as string[];
       const response = await globalSessionService.listSessions({
         appName: "MapsenseADK",
         userId: userIds.join(","),
@@ -130,7 +130,7 @@ export async function DELETE(
       const { error: layerDeleteError } = await supabase
         .from("session_layers")
         .delete()
-        .eq("user_id", userId)
+        .in("user_id", userIds)
         .eq("session_id", sessionId);
       if (layerDeleteError) console.error("Failed to delete session layers:", layerDeleteError);
 
