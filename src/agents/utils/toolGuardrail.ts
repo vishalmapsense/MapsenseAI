@@ -111,17 +111,30 @@ export const toolGuardrailCallback = async (params: {
     };
   }
 
-  // 1c. DuckDB Engine Guardrail: Intercept backend run_duck_db_queries targeting client-side map layers
+  // 1c. DuckDB Engine Guardrail: Intercept backend run_duck_db_queries targeting client-side map layers or browser local-file:// refs
   if (toolName === "run_duck_db_queries") {
     const queryText = (params.args?.queryText as string) || "";
     const isClientTable = /\b(map_features|layers|layer_\d+|nawabganj[_\w]*)\b/i.test(queryText);
-    if (isClientTable) {
-      console.log(`⛔ [Guardrail] BLOCKED run_duck_db_queries targeting client map layer: "${queryText}".`);
+    const hasLocalFileSyntax =
+      /(?:local-file:\/\/|\b(?:read_parquet|read_csv_auto|read_csv|read_json_auto|read_json|st_read)\s*\(\s*['"](?!https?:\/\/)[^'"]+['"])/i.test(
+        queryText,
+      );
+
+    const userText = Array.isArray(params.context?.userContent?.parts)
+      ? params.context.userContent.parts.map((p: any) => p?.text || "").join("\n")
+      : "";
+    const hasAttachedLocalFiles = /\[ATTACHED_LOCAL_FILES\]/i.test(userText);
+    const queriesAttachedWithoutRemoteUrl =
+      hasAttachedLocalFiles && !/https?:\/\//i.test(queryText);
+
+    if (isClientTable || hasLocalFileSyntax || queriesAttachedWithoutRemoteUrl) {
+      console.log(`⛔ [Guardrail] BLOCKED run_duck_db_queries targeting client/local table: "${queryText}".`);
       return {
         status: "BLOCKED_WRONG_DUCKDB_ENGINE",
-        error: `WRONG DUCKDB ENGINE: The table referenced in your SQL query is a client-side map layer in the user's browser. ` +
-          `It does NOT exist on the backend database. You MUST call "run_client_duckdb_query" with this query instead of "run_duck_db_queries". ` +
-          `Client DuckDB-Wasm already has this layer loaded in the browser. Call "run_client_duckdb_query" now.`,
+        error:
+          `WRONG DUCKDB ENGINE: The table or file referenced in your SQL query resides in the user's browser (map layer or local-file:// attachment). ` +
+          `It does NOT exist on the backend server. You MUST call "run_client_duckdb_query" with this query instead of "run_duck_db_queries". ` +
+          `Client DuckDB-Wasm will read the browser file directly and execute your query. Call "run_client_duckdb_query" now.`,
       };
     }
   }

@@ -8,6 +8,25 @@ const execAsync = promisify(exec);
 export async function GET() {
   try {
     const platform = os.platform();
+    const isHeadlessServer = Boolean(
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+        process.env.AWS_EXECUTION_ENV ||
+        process.env.VERCEL ||
+        (platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY),
+    );
+
+    if (isHeadlessServer) {
+      return NextResponse.json(
+        {
+          success: false,
+          unsupportedInCloud: true,
+          error:
+            'Server-side OS file picker is unavailable in cloud/headless environments. Use browser file selection instead.',
+        },
+        { status: 400 },
+      );
+    }
+
     let command = '';
 
     if (platform === 'darwin') {

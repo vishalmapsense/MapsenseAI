@@ -160,6 +160,14 @@ const PLAYGROUND_AGENT_SKILL =
   "  → Do NOT ask the user again — the boundary is already provided.";
 
 const DUCKDB_AGENT_SKILL =
+  "BROWSER ATTACHED LOCAL FILES ([ATTACHED_LOCAL_FILES] with local-file://... — CRITICAL):\n" +
+  "- When the user message contains [ATTACHED_LOCAL_FILES] (e.g. '- local-file://sales.parquet', '- local-file://stores.csv', '- local-file://zones.geojson'):\n" +
+  "  1. That file lives ONLY inside the user's browser (it is NEVER uploaded to the backend server).\n" +
+  "  2. ❌ NEVER call backend 'run_duck_db_queries' for local-file:// paths or attached filenames — backend cannot read browser files.\n" +
+  "  3. ✅ ALWAYS call 'run_client_duckdb_query' (client-side DuckDB-Wasm in the browser).\n" +
+  "  4. You may query using either the sanitized table name (filename without extension, lowercase underscores, e.g. 'local-file://Sales Data.parquet' -> \"sales_data\") OR standard DuckDB reader functions with the exact attached reference (e.g. SELECT * FROM read_parquet('local-file://sales.parquet') LIMIT 50; or SELECT * FROM read_csv_auto('local-file://stores.csv') LIMIT 50;).\n" +
+  "  5. When querying unknown columns in a local-file:// dataset, run `DESCRIBE SELECT * FROM \"<table_name>\";` or `SELECT * FROM \"<table_name>\" LIMIT 10;` via `run_client_duckdb_query` first.\n" +
+  "  6. If the user wants filtered/queried local data DRAWN on the map, set applyToMap: true on 'run_client_duckdb_query' (keep lat/lng or geometry column in SELECT).\n\n" +
   "MAP LAYERS & [SELECTED_MAP_LAYERS] (CRITICAL — ALWAYS FOLLOW):\n" +
   "- When the user asks to query or analyze map layers (or message contains [SELECTED_MAP_LAYERS] or [MAP_SQL_CONTEXT]):\n" +
   '  1. The target table (e.g. "nyc_census_population_data", "nawabganj_ho", "layer_1", "map_features") is ALREADY LOADED in client-side DuckDB-Wasm in the browser.\n' +
@@ -204,8 +212,9 @@ const DUCKDB_AGENT_SKILL =
   "   Required param: queryText (the SQL query string).\n" +
   "   Optional param: description (string).\n" +
   "   WHEN TO USE:\n" +
+  "   - Queries on [ATTACHED_LOCAL_FILES] (`local-file://...`) picked from the user's computer.\n" +
   "   - Queries on layers/features already loaded or visible on the map.\n" +
-  "   - In-memory tables available: 'map_features' (all active features), 'layers' (layer metadata), or specific layer names.\n" +
+  "   - In-memory tables available: 'map_features' (all active features), 'layers' (layer metadata), attached local file tables, or specific layer names.\n" +
   "   - Both simple aggregations (SUM, AVG, MIN, MAX) and HEAVY/COMPLEX spatial analysis (e.g. ST_Intersection) if intended by the user to run locally.\n" +
   "   - Fast, zero-server latency execution via WASM.\n" +
   "\n" +
@@ -213,14 +222,14 @@ const DUCKDB_AGENT_SKILL =
   "   Required param: queryText (the SQL query string).\n" +
   "   Optional params: saveAsJSON (boolean), fileNameJSON (string).\n" +
   "   WHEN TO USE (COMPLEX ANALYSIS & HEAVY DATASETS):\n" +
-  "   - Massive remote Parquet/CSV files, large external URLs requiring backend fetch/compute.\n" +
+  "   - Massive remote Parquet/CSV files, large external HTTP/HTTPS URLs requiring backend fetch/compute.\n" +
   "   - Complex multi-dataset spatial joins (e.g., ST_Intersects on large external shapefiles).\n" +
   "   - Database tables stored in backend instance.\n" +
   "\n" +
   "ROUTING HEURISTIC:\n" +
-  "   - By default, use run_client_duckdb_query for data ALREADY ON THE MAP or any analysis the user wants to run in the browser.\n" +
+  "   - ALWAYS use run_client_duckdb_query for [ATTACHED_LOCAL_FILES] (`local-file://...`) or data ALREADY ON THE MAP.\n" +
   "   - You are ALLOWED to run HEAVY and COMPLEX spatial queries using run_client_duckdb_query if it aligns with the user's intent (e.g., they explicitly ask to run it on the client, or are querying map layers). The client-side DuckDB-Wasm can handle it.\n" +
-  "   - Only USE run_duck_db_queries for heavy external file analysis if it specifically requires backend-only resources or if the user explicitly requests server-side compute.\n" +
+  "   - Only USE run_duck_db_queries for heavy external HTTP/HTTPS file analysis if it specifically requires backend-only resources or if the user explicitly requests server-side compute.\n" +
   "\n" +
   "NEW DATASET / UNFAMILIAR URL WORKFLOW (MANDATORY):\n" +
   "   - When given a new dataset URL or file whose exact schema/columns you do not know with 100% certainty:\n" +
@@ -453,10 +462,10 @@ const PLANNER_AGENT_SKILL =
   "       → YES → mapbox_agent\n" +
   "   Q3: Does it need PLATFORM data (zip boundaries, district boundaries, user layers, OSM queries)?\n" +
   "       → YES → playground_agent\n" +
-  "   Q4: Does user want to ANALYZE/QUERY a dataset, file, CSV, Parquet, or GeoJSON using DuckDB/SQL, or query map layers?\n" +
-  "       → YES → duckdb_agent (duckdb_agent will automatically select run_client_duckdb_query for small/normal queries or run_duck_db_queries for heavy backend analysis)\n" +
-  "   Q5: Is the user providing a direct external link (like github.com, http, https) or [ATTACHED_LOCAL_FILES] for DISPLAY/LOADING (not SQL analysis)?\n" +
-  "       → YES → map_ui_agent (using map_load_url for EACH file/URL)\n" +
+  "   Q4: Does user want to ANALYZE/QUERY a dataset, file, CSV, Parquet, or GeoJSON (including [ATTACHED_LOCAL_FILES] local-file://) using DuckDB/SQL, or query map layers?\n" +
+  "       → YES → duckdb_agent (duckdb_agent MUST use run_client_duckdb_query for [ATTACHED_LOCAL_FILES] / map layers, or run_duck_db_queries for external HTTP/HTTPS analysis)\n" +
+  "   Q5: Is the user providing a direct external link (like github.com, http, https) or [ATTACHED_LOCAL_FILES] for DISPLAY/DRAWING/LOADING on the map (not SQL analysis)?\n" +
+  "       → YES → map_ui_agent (using map_load_url with the exact URL / local-file:// reference for EACH file/URL)\n" +
   "   Q6: Does it need MAP DISPLAY action (zoom, fly, draw, markers, clear, base map, load URL)?\n" +
   "       → YES → map_ui_agent\n" +
   "   Q7: Does it need MULTIPLE steps (e.g., fetch data THEN display)?\n" +
@@ -484,7 +493,9 @@ const PLANNER_AGENT_SKILL =
   "   '5 places best order' → mapbox_agent(optimization) → map_ui_agent(fit_bounds) → verify\n" +
   "   'Delhi 10km cafes' → mapbox_agent(geocode + category_search) → map_ui_agent(fit_bounds) → verify\n" +
   "   'Load https://github.com/.../india.geojson' → map_ui_agent(map_load_url) → verify\n" +
-  "   'load this data' + [ATTACHED_LOCAL_FILES] → map_ui_agent(map_load_url for each attached file + map_fit_bounds) → verify\n" +
+  "   'load this data' + [ATTACHED_LOCAL_FILES] → map_ui_agent(map_load_url with exact local-file:// path + map_fit_bounds) → verify\n" +
+  "   'map par draw karo / plot on map' + [ATTACHED_LOCAL_FILES] → map_ui_agent(map_load_url with exact local-file:// path + map_fit_bounds) → verify\n" +
+  "   'count rows / analyze / top 10 / filter' + [ATTACHED_LOCAL_FILES] → duckdb_agent(run_client_duckdb_query on the local-file:// file; set applyToMap=true if user also wants results drawn on map) → verify\n" +
   "   'Find schools' (no region) → playground_agent asks user for region/boundary → STOP (HITL)\n" +
   "   'find all hospitals in 208002 pincode' → playground_agent(get_zip_data for 208002 → run_osm_query with Polygon Search query 610acbb8-9d09-463b-bfcd-74b03e89082f and poly parameter) → verify\n" +
   "   'Schools in Delhi' → playground_agent(get_district_data for Delhi → run_osm_query with Polygon Search query and boundary poly parameter) → verify\n" +

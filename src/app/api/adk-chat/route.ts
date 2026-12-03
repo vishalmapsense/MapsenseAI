@@ -546,41 +546,55 @@ export async function POST(req: NextRequest) {
                     call.name === "map_load_url" &&
                     typeof call.args?.url === "string"
                   ) {
-                    try {
+                    const urlArg = call.args.url.trim();
+                    const labelArg =
+                      typeof call.args?.label === "string" && call.args.label.trim().length > 0
+                        ? call.args.label.trim()
+                        : urlArg.split("/").pop()?.replace(/\.[^/.]+$/, "") || "External Data";
+
+                    if (urlArg.startsWith("local-file://")) {
                       sendEvent({
                         type: "status",
-                        message: `Fetching external spatial data...`,
+                        message: `Loading local file ${labelArg} in browser...`,
                       });
-                      const labelArg =
-                        typeof call.args?.label === "string" && call.args.label.trim().length > 0
-                          ? call.args.label.trim()
-                          : typeof call.args?.url === "string"
-                            ? call.args.url.split("/").pop()?.replace(/\.[^/.]+$/, "") || "External Data"
-                            : "External Data";
+                      clientToolCommands.push({
+                        type: "LOAD_URL",
+                        payload: {
+                          url: urlArg,
+                          label: labelArg,
+                        },
+                      });
+                    } else {
+                      try {
+                        sendEvent({
+                          type: "status",
+                          message: `Fetching external spatial data...`,
+                        });
 
-                      const finalGeojson = await fetchAndNormalizeSpatialUrl(
-                        call.args.url,
-                        labelArg,
-                        { resolveMcpResource },
-                      );
+                        const finalGeojson = await fetchAndNormalizeSpatialUrl(
+                          urlArg,
+                          labelArg,
+                          { resolveMcpResource },
+                        );
 
-                      if (finalGeojson) {
-                        clientToolCommands.push({
-                          type: "ADD_GEOJSON",
-                          payload: {
-                            geojson: finalGeojson,
-                            label: labelArg,
-                          },
+                        if (finalGeojson) {
+                          clientToolCommands.push({
+                            type: "ADD_GEOJSON",
+                            payload: {
+                              geojson: finalGeojson,
+                              label: labelArg,
+                            },
+                          });
+                        }
+                      } catch (e: any) {
+                        const msg = e instanceof Error ? e.message : String(e);
+                        console.error("Failed to fetch URL in backend route:", e);
+                        agentErrors.push({
+                          agent: "route",
+                          code: "FETCH_FAILED",
+                          message: `Failed to load spatial data from URL: ${msg}`,
                         });
                       }
-                    } catch (e: any) {
-                      const msg = e instanceof Error ? e.message : String(e);
-                      console.error("Failed to fetch URL in backend route:", e);
-                      agentErrors.push({
-                        agent: "route",
-                        code: "FETCH_FAILED",
-                        message: `Failed to load spatial data from URL: ${msg}`,
-                      });
                     }
                   } else if (
                     call.name === "map_add_geojson" &&
@@ -1143,8 +1157,10 @@ export async function POST(req: NextRequest) {
           attachedFileLines = fileLines;
 
           // Ensure any client DuckDB query command knows about the attached files
+          let hasClientDuckDbCommand = false;
           for (const cmd of clientToolCommands) {
             if (cmd.type === "RUN_CLIENT_DUCKDB_QUERY") {
+              hasClientDuckDbCommand = true;
               cmd.payload = cmd.payload || {};
               if (!cmd.payload.attachedFiles || cmd.payload.attachedFiles.length === 0) {
                 cmd.payload.attachedFiles = fileLines;
@@ -1152,69 +1168,72 @@ export async function POST(req: NextRequest) {
             }
           }
 
-          for (const filePath of fileLines) {
-            const lower = filePath.toLowerCase();
-            const isJsonSpatial =
-              lower.endsWith(".geojson") ||
-              lower.endsWith(".json") ||
-              lower.endsWith(".kml") ||
-              lower.endsWith(".topojson");
-            const isTabularSpatial =
-              lower.endsWith(".parquet") ||
-              lower.endsWith(".csv");
+          if (!hasClientDuckDbCommand) {
+            for (const filePath of fileLines) {
+              const lower = filePath.toLowerCase();
+              const isJsonSpatial =
+                lower.endsWith(".geojson") ||
+                lower.endsWith(".json") ||
+                lower.endsWith(".kml") ||
+                lower.endsWith(".topojson");
+              const isTabularSpatial =
+                lower.endsWith(".parquet") ||
+                lower.endsWith(".csv");
 
-            if (!isJsonSpatial && !isTabularSpatial) continue;
+              if (!isJsonSpatial && !isTabularSpatial) continue;
 
-            const baseName = filePath.split("/").pop()?.replace(/\.[^/.]+$/, "") || "Attached Layer";
+              const baseName = filePath.split("/").pop()?.replace(/\.[^/.]+$/, "") || "Attached Layer";
+              const isBrowserLocal = filePath.startsWith("local-file://");
 
-            // Check if this file was already added to clientToolCommands
-            const alreadyAdded = clientToolCommands.some(
-              (c) =>
-                (c.type === "ADD_GEOJSON" &&
-                  (c.payload?.label === baseName ||
-                    c.payload?.label === filePath ||
-                    c.payload?.geojson?._sourcePath === filePath)) ||
-                (c.type === "LOAD_URL" &&
-                  (c.payload?.url === filePath || c.payload?.label === baseName)),
-            );
+              // Check if this file was already added to clientToolCommands
+              const alreadyAdded = clientToolCommands.some(
+                (c) =>
+                  (c.type === "ADD_GEOJSON" &&
+                    (c.payload?.label === baseName ||
+                      c.payload?.label === filePath ||
+                      c.payload?.geojson?._sourcePath === filePath)) ||
+                  (c.type === "LOAD_URL" &&
+                    (c.payload?.url === filePath || c.payload?.label === baseName)),
+              );
 
-            if (!alreadyAdded) {
-              if (isTabularSpatial) {
-                console.log(`🚀 [ADK Route] Auto-loading attached tabular/parquet file via LOAD_URL: ${filePath}`);
-                sendEvent({
-                  type: "status",
-                  message: `Loading ${baseName} (${lower.endsWith(".parquet") ? "Parquet" : "CSV"}) on map...`,
-                });
-                clientToolCommands.push({
-                  type: "LOAD_URL",
-                  payload: {
-                    url: filePath,
-                    label: baseName,
-                  },
-                });
-                if (!clientToolCommands.some((c) => c.type === "FIT_BOUNDS" || c.type === "FLY_TO")) {
-                  clientToolCommands.push({ type: "FIT_BOUNDS", payload: {} });
-                }
-              } else {
-                try {
-                  console.log(`🚀 [ADK Route] Auto-loading attached spatial file: ${filePath}`);
+              if (!alreadyAdded) {
+                if (isTabularSpatial || isBrowserLocal) {
+                  console.log(`🚀 [ADK Route] Auto-loading attached local file via client LOAD_URL: ${filePath}`);
                   sendEvent({
                     type: "status",
-                    message: `Loading ${baseName} on map...`,
+                    message: `Loading ${baseName} in browser...`,
                   });
-                  const norm = await fetchAndNormalizeSpatialUrl(filePath, baseName, { resolveMcpResource });
-                  if (norm && norm.features && norm.features.length > 0) {
-                    clientToolCommands.push({
-                      type: "ADD_GEOJSON",
-                      payload: {
-                        geojson: norm,
-                        label: baseName,
-                      },
-                    });
-                    console.log(`  ✅ Added ${norm.features.length} features from attached file '${baseName}'`);
+                  clientToolCommands.push({
+                    type: "LOAD_URL",
+                    payload: {
+                      url: filePath,
+                      label: baseName,
+                    },
+                  });
+                  if (!clientToolCommands.some((c) => c.type === "FIT_BOUNDS" || c.type === "FLY_TO")) {
+                    clientToolCommands.push({ type: "FIT_BOUNDS", payload: {} });
                   }
-                } catch (e: any) {
-                  console.error(`Failed to auto-load attached file '${filePath}':`, e);
+                } else {
+                  try {
+                    console.log(`🚀 [ADK Route] Auto-loading attached spatial file: ${filePath}`);
+                    sendEvent({
+                      type: "status",
+                      message: `Loading ${baseName} on map...`,
+                    });
+                    const norm = await fetchAndNormalizeSpatialUrl(filePath, baseName, { resolveMcpResource });
+                    if (norm && norm.features && norm.features.length > 0) {
+                      clientToolCommands.push({
+                        type: "ADD_GEOJSON",
+                        payload: {
+                          geojson: norm,
+                          label: baseName,
+                        },
+                      });
+                      console.log(`  ✅ Added ${norm.features.length} features from attached file '${baseName}'`);
+                    }
+                  } catch (e: any) {
+                    console.error(`Failed to auto-load attached file '${filePath}':`, e);
+                  }
                 }
               }
             }

@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { Textarea } from "@/components/ui/textarea";
 import { useChatStore } from "@/stores/useChatStore";
 import { useMapStore } from "@/stores/useMapStore";
+import { useLocalFileStore } from "@/stores/useLocalFileStore";
 import { Spinner } from "@/components/ui/spinner";
 import { useModelSettingsStore, ALL_MODELS } from "@/stores/useModelSettingsStore";
 import { motion, AnimatePresence } from "framer-motion";
@@ -136,45 +137,71 @@ export const ChatInput = ({ isSplit = false }: { isSplit?: boolean }) => {
   } = useChatStore();
   const [showPlusMenu, setShowPlusMenu] = useState(false);
   const plusMenuRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const handleAddLocalFile = useCallback(async () => {
-    setShowPlusMenu(false);
-    
-    // Show a loading toast
-    const toastId = toast.loading("Waiting for file selection...");
-    
-    try {
-      const response = await fetch("/api/select-file");
-      const data = await response.json();
-      
-      toast.dismiss(toastId);
-      
-      if (!data.success) {
-        if (data.error !== "User canceled file selection") {
-          toast.error(data.error || "Failed to select file");
+  const handleBrowserFileSelect = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = "";
+      if (files.length === 0) return;
+
+      const validExtensions = [
+        ".csv",
+        ".parquet",
+        ".geojson",
+        ".json",
+        ".kml",
+        ".topojson",
+        ".shp",
+        ".zip",
+        ".db",
+        ".sqlite",
+      ];
+
+      let addedCount = 0;
+      for (const file of files) {
+        const lowerName = file.name.toLowerCase();
+        const hasValidExtension = validExtensions.some((ext) =>
+          lowerName.endsWith(ext)
+        );
+        if (!hasValidExtension) {
+          toast.error(
+            `Invalid file format "${file.name}". Supported: ${validExtensions.join(", ")}`
+          );
+          continue;
         }
-        return;
+
+        const refPath = useLocalFileStore.getState().registerFile(file);
+        try {
+          const { clientDuckDB } = await import(
+            "@/services/duckdb/clientDuckDB"
+          );
+          clientDuckDB.invalidateLocalFile(refPath);
+        } catch {}
+        addSelectedFile(refPath);
+        addedCount++;
       }
-      
-      const path = data.path;
-      if (!path) return;
-      
-      const trimmedPath = path.trim();
-      const validExtensions = ['.csv', '.parquet', '.geojson', '.json', '.shp', '.zip', '.db', '.sqlite'];
-      const hasValidExtension = validExtensions.some(ext => trimmedPath.toLowerCase().endsWith(ext));
-      
-      if (!hasValidExtension) {
-        toast.error(`Invalid file format. Supported formats: ${validExtensions.join(", ")}`);
-        return;
+
+      if (addedCount > 0) {
+        toast.success(
+          addedCount === 1
+            ? `Added "${files[0].name}" (local reference ready for DuckDB & Map)`
+            : `Added ${addedCount} local files ready for DuckDB & Map`
+        );
       }
-      
-      addSelectedFile(trimmedPath);
-      toast.success("File added successfully!");
-    } catch (error) {
-      toast.dismiss(toastId);
-      toast.error("Failed to open file picker");
+    },
+    [addSelectedFile]
+  );
+
+  const handleAddLocalFile = useCallback(() => {
+    setShowPlusMenu(false);
+    // Open native browser file picker directly (works on both deployed HTTPS & localhost)
+    if (fileInputRef.current) {
+      fileInputRef.current.click();
+    } else {
+      toast.error("File picker unavailable");
     }
-  }, [addSelectedFile]);
+  }, []);
 
   // Close plus menu on outside click
   useEffect(() => {
@@ -442,6 +469,15 @@ export const ChatInput = ({ isSplit = false }: { isSplit?: boolean }) => {
                 )}
               </AnimatePresence>
             </div>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept=".csv,.parquet,.geojson,.json,.kml,.topojson,.shp,.zip,.db,.sqlite"
+              className="hidden"
+              onChange={handleBrowserFileSelect}
+            />
 
             <ModelSelector />
           </div>
