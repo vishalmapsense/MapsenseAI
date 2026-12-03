@@ -75,6 +75,20 @@ export async function GET(
       (layerRecords || []).map(async (l: any) => {
         if (l.geojson?._is_storage && l.geojson?._storage_path) {
           try {
+            const { data: signedData, error: signedErr } = await supabase.storage
+              .from("session-layers")
+              .createSignedUrl(l.geojson._storage_path, 300);
+            if (!signedErr && signedData?.signedUrl) {
+              const baseUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || "").replace(/\/+$/, "");
+              const signedUrl = /^https?:\/\//i.test(signedData.signedUrl) || !baseUrl
+                ? signedData.signedUrl
+                : `${baseUrl}${signedData.signedUrl.startsWith("/") ? "" : "/storage/v1"}${signedData.signedUrl}`;
+              return {
+                ...l.geojson,
+                _is_storage: true,
+                _storage_signed_url: signedUrl,
+              };
+            }
             const { data: fileData, error: downloadErr } = await supabase.storage
               .from("session-layers")
               .download(l.geojson._storage_path);

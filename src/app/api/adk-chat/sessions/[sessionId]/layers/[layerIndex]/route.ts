@@ -25,20 +25,24 @@ export async function DELETE(
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const userId = user.email || user.id;
+    const userIds = Array.from(
+      new Set([user.email, user.id].filter((v): v is string => typeof v === "string" && v.trim().length > 0))
+    );
 
     // Check and clean up storage file if layer was stored in Supabase Storage
     try {
-      const { data: targetLayer } = await supabase
+      const { data: targetLayers } = await supabase
         .from("session_layers")
         .select("geojson")
-        .eq("user_id", userId)
+        .in("user_id", userIds)
         .eq("session_id", sessionId)
-        .eq("layer_index", layerIdx)
-        .maybeSingle();
+        .eq("layer_index", layerIdx);
 
-      if (targetLayer?.geojson?._is_storage && targetLayer.geojson?._storage_path) {
-        await supabase.storage.from("session-layers").remove([targetLayer.geojson._storage_path]);
+      const pathsToRemove = (targetLayers || [])
+        .filter((l: any) => l?.geojson?._is_storage && l?.geojson?._storage_path)
+        .map((l: any) => l.geojson._storage_path);
+      if (pathsToRemove.length > 0) {
+        await supabase.storage.from("session-layers").remove(pathsToRemove);
       }
     } catch (e) {
       console.warn("[Layer DELETE] Failed to remove storage file:", e);
@@ -48,7 +52,7 @@ export async function DELETE(
     const { error: deleteError } = await supabase
       .from("session_layers")
       .delete()
-      .eq("user_id", userId)
+      .in("user_id", userIds)
       .eq("session_id", sessionId)
       .eq("layer_index", layerIdx);
 
@@ -59,7 +63,7 @@ export async function DELETE(
     const { data: remaining, error: fetchError } = await supabase
       .from("session_layers")
       .select("id, layer_index")
-      .eq("user_id", userId)
+      .in("user_id", userIds)
       .eq("session_id", sessionId)
       .order("layer_index", { ascending: true });
 

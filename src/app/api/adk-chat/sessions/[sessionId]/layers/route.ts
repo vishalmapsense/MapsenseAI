@@ -21,6 +21,24 @@ function getStoragePrefixes(user: { id: string; email?: string | null }): string
   );
 }
 
+function getUserIds(user: { id: string; email?: string | null }): string[] {
+  return Array.from(
+    new Set(
+      [user.email, user.id].filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0
+      )
+    )
+  );
+}
+
+function normalizeSignedStorageUrl(signedUrl: string): string {
+  if (!signedUrl) return signedUrl;
+  if (/^https?:\/\//i.test(signedUrl)) return signedUrl;
+  const baseUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || "").replace(/\/+$/, "");
+  if (!baseUrl) return signedUrl;
+  return `${baseUrl}${signedUrl.startsWith("/") ? "" : "/storage/v1"}${signedUrl}`;
+}
+
 function isOwnedStoragePath(
   storagePath: unknown,
   user: { id: string; email?: string | null }
@@ -51,38 +69,96 @@ export async function GET(
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const userId = user.email || user.id;
+    const userIds = getUserIds(user);
 
-    const { data: layers, error } = await supabase
+    const { data: rawLayers, error } = await supabase
       .from("session_layers")
       .select("*")
-      .eq("user_id", userId)
+      .in("user_id", userIds)
       .eq("session_id", sessionId)
       .order("layer_index", { ascending: true });
 
     if (error) throw error;
 
-    // Resolve any layers stored in Supabase Storage
-    const resolvedLayers = await Promise.all(
-      (layers || []).map(async (layer: any) => {
-        if (layer.geojson?._is_storage && layer.geojson?._storage_path) {
-          try {
-            const { data: fileData, error: downloadError } = await supabase.storage
-              .from(STORAGE_BUCKET)
-              .download(layer.geojson._storage_path);
+    // Deduplicate by layer_index if legacy rows exist across both user.email and user.id
+    const dedupedByIndex = new Map<number, any>();
+    for (const row of rawLayers || []) {
+      const existing = dedupedByIndex.get(row.layer_index);
+      if (!existing || new Date(row.created_at || 0).getTime() >= new Date(existing.created_at || 0).getTime()) {
+        dedupedByIndex.set(row.layer_index, row);
+      }
+    }
+    const layers = Array.from(dedupedByIndex.values()).sort(
+      (a, b) => a.layer_index - b.layer_index
+    );
 
-            if (!downloadError && fileData) {
-              const text = await fileData.text();
-              return { ...layer, geojson: JSON.parse(text) };
+    // Resolve layers stored in Supabase Storage via short-lived signed download URLs
+    // so large layers (> 2 MB) download directly in the browser and never hit Lambda response limits.
+    const resolvedLayers = await Promise.all(
+      layers.map(async (layer: any) => {
+        if (layer.geojson?._is_storage && layer.geojson?._storage_path) {
+          const storagePath = layer.geojson._storage_path;
+          try {
+            const { data: signedData, error: signedError } = await supabase.storage
+              .from(STORAGE_BUCKET)
+              .createSignedUrl(storagePath, 300);
+
+            if (!signedError && signedData?.signedUrl) {
+              return {
+                ...layer,
+                geojson: {
+                  ...layer.geojson,
+                  _is_storage: true,
+                  _storage_signed_url: normalizeSignedStorageUrl(signedData.signedUrl),
+                },
+              };
             }
-            if (downloadError) {
-              console.warn(
-                `[Layers GET] Storage download error for layer ${layer.layer_index} (${layer.geojson._storage_path}):`,
-                downloadError.message
-              );
+
+            console.warn(
+              `[Layers GET] createSignedUrl failed for layer ${layer.layer_index} (${storagePath}):`,
+              signedError?.message || "Unknown signed URL error"
+            );
+
+            // Fallback: server download only when payload is small enough for SSR response
+            const sizeBytes = Number(layer.geojson?._size_bytes || 0);
+            if (!sizeBytes || sizeBytes <= STORAGE_THRESHOLD_BYTES) {
+              const { data: fileData, error: downloadError } = await supabase.storage
+                .from(STORAGE_BUCKET)
+                .download(storagePath);
+
+              if (!downloadError && fileData) {
+                const text = await fileData.text();
+                return { ...layer, geojson: JSON.parse(text) };
+              }
+              return {
+                ...layer,
+                geojson: {
+                  ...layer.geojson,
+                  _storage_error:
+                    downloadError?.message ||
+                    signedError?.message ||
+                    "Failed to download layer from storage",
+                },
+              };
             }
-          } catch (storageErr) {
-            console.warn(`[Layers GET] Failed to fetch layer ${layer.layer_index} from storage:`, storageErr);
+
+            return {
+              ...layer,
+              geojson: {
+                ...layer.geojson,
+                _storage_error:
+                  signedError?.message || "Failed to generate download URL for storage layer",
+              },
+            };
+          } catch (storageErr: any) {
+            console.warn(`[Layers GET] Failed to resolve storage layer ${layer.layer_index}:`, storageErr);
+            return {
+              ...layer,
+              geojson: {
+                ...layer.geojson,
+                _storage_error: storageErr?.message || "Failed to resolve storage layer",
+              },
+            };
           }
         }
         return layer;
@@ -197,6 +273,10 @@ export async function POST(
         _is_storage: true,
         _storage_path: geojson._storage_path,
         _size_bytes: geojson._size_bytes || 0,
+        ...(geojson._layerName ? { _layerName: geojson._layerName } : {}),
+        ...(geojson._layerStyle ? { _layerStyle: geojson._layerStyle } : {}),
+        ...(geojson._layerType ? { _layerType: geojson._layerType } : {}),
+        ...(geojson._layerConfig ? { _layerConfig: geojson._layerConfig } : {}),
         type: "FeatureCollection",
         features: [],
       };
@@ -255,16 +335,23 @@ export async function POST(
       }
     }
 
+    const userIds = getUserIds(user);
+    let targetUserId = userId;
+
     // Track superseded storage object so old files don't linger after layer updates
     try {
-      const { data: existingRow } = await supabase
+      const { data: existingRows } = await supabase
         .from("session_layers")
-        .select("geojson")
-        .eq("user_id", userId)
+        .select("user_id, geojson")
+        .in("user_id", userIds)
         .eq("session_id", sessionId)
         .eq("layer_index", layerIndex)
-        .maybeSingle();
+        .limit(1);
 
+      const existingRow = existingRows?.[0];
+      if (existingRow?.user_id) {
+        targetUserId = existingRow.user_id;
+      }
       const oldPath = existingRow?.geojson?._storage_path;
       const newPath = layerDataToSave?._storage_path;
       if (oldPath && oldPath !== newPath) {
@@ -279,7 +366,7 @@ export async function POST(
       .from("session_layers")
       .upsert(
         {
-          user_id: userId,
+          user_id: targetUserId,
           session_id: sessionId,
           layer_index: layerIndex,
           layer_name: layerName || "Layer",
@@ -334,14 +421,14 @@ export async function DELETE(
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const userId = user.email || user.id;
+    const userIds = getUserIds(user);
 
     // Clean up any files in Supabase Storage for this session
     try {
       const { data: layers } = await supabase
         .from("session_layers")
         .select("geojson")
-        .eq("user_id", userId)
+        .in("user_id", userIds)
         .eq("session_id", sessionId);
 
       const storagePaths = (layers || [])
@@ -358,7 +445,7 @@ export async function DELETE(
     const { error } = await supabase
       .from("session_layers")
       .delete()
-      .eq("user_id", userId)
+      .in("user_id", userIds)
       .eq("session_id", sessionId);
 
     if (error) throw error;

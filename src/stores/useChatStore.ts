@@ -13,7 +13,12 @@ import { ChatMessage, QueryResultData } from "@/types/mcp.types";
 import { toast } from "sonner";
 import { useMapStore } from "./useMapStore";
 import { executeClientCommands } from "@/lib/mapExecutor";
-import { fetchSessionLayers, deleteAllLayers, setSessionLayersCache } from "@/services/layerSyncService";
+import {
+  fetchSessionLayers,
+  deleteAllLayers,
+  setSessionLayersCache,
+  hydrateStorageLayers,
+} from "@/services/layerSyncService";
 import { queryResultService } from "@/services/queryResultService";
 import { streamAdkChat } from "@/lib/adkStreamClient";
 
@@ -25,6 +30,29 @@ export interface ChatSession {
 }
 
 const RECENT_SHARED_KEY = "mapsense_recent_shared_sessions";
+const ACTIVE_SESSION_KEY = "mapsense_active_session_id";
+
+function getSavedActiveSessionId(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return localStorage.getItem(ACTIVE_SESSION_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveActiveSessionId(sessionId: string | null) {
+  if (typeof window === "undefined") return;
+  try {
+    if (sessionId && !sessionId.startsWith("shared-")) {
+      localStorage.setItem(ACTIVE_SESSION_KEY, sessionId);
+    } else if (!sessionId) {
+      localStorage.removeItem(ACTIVE_SESSION_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function getRecentSharedSessions(): ChatSession[] {
   if (typeof window === "undefined") return [];
@@ -693,9 +721,11 @@ export const useChatStore = create<ChatState>((set, get) => {
     const state = get();
     const session = state.sessions.find(s => s.id === id);
     if (!session) return;
+    saveActiveSessionId(id);
     set({ activeSessionId: id, messages: session.messages, error: null, isChatOpen: true, isChatMinimized: false });
     // Load layers for this session and render on map
     fetchSessionLayers(id).then((layers) => {
+      if (get().activeSessionId !== id) return;
       if (layers.length > 0) {
         useMapStore.getState().setMapFeatures(layers);
         useMapStore.getState().triggerZoomToFit();
@@ -720,6 +750,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         messages: [],
         updatedAt: Date.now()
       };
+      saveActiveSessionId(newSession.id);
       // Clear map when creating a new session
       useMapStore.getState().setMapFeatures([]);
       return {
@@ -766,10 +797,17 @@ export const useChatStore = create<ChatState>((set, get) => {
           return { sessions: [...mergedSessions, ...newShared] };
         });
         
-        // Auto-load latest session if no active session is set
+        // Auto-load saved active session (or latest session) on browser refresh unless viewing a share link
+        const hasShareParam =
+          typeof window !== "undefined" &&
+          Boolean(new URLSearchParams(window.location.search).get("shareId"));
         const { activeSessionId, loadSessionHistory } = get();
-        if (!activeSessionId && data.sessions.length > 0) {
-          await loadSessionHistory(data.sessions[0].id);
+        if (!hasShareParam && !activeSessionId && data.sessions.length > 0) {
+          const savedId = getSavedActiveSessionId();
+          const targetSession =
+            (savedId && data.sessions.find((s: any) => s.id === savedId)) ||
+            data.sessions[0];
+          await loadSessionHistory(targetSession.id);
         }
       }
     } catch (e) {
@@ -786,10 +824,11 @@ export const useChatStore = create<ChatState>((set, get) => {
       const shareId = sessionId.replace("shared-", "");
       return get().loadSharedSession(shareId);
     }
-    
+
+    saveActiveSessionId(sessionId);
     const existingSession = state.sessions.find(s => s.id === sessionId);
     
-    // Serve from cache if messages are already loaded
+    // Serve messages from cache if already loaded, while ensuring layers + query results sync cleanly
     if (existingSession && existingSession.messages && existingSession.messages.length > 0) {
       console.log(`[ChatStore] ⚡ Serving chat from cache for session ${sessionId}`);
       set({ 
@@ -800,42 +839,61 @@ export const useChatStore = create<ChatState>((set, get) => {
         isChatMinimized: false
       });
       
-      
-      const layers = await fetchSessionLayers(sessionId);
+      const [layers] = await Promise.all([
+        fetchSessionLayers(sessionId),
+        get().fetchQueryResults(sessionId),
+      ]);
+      if (get().activeSessionId !== sessionId) return;
+
       useMapStore.getState().setMapFeatures(layers.length > 0 ? layers : []);
       if (layers.length > 0) useMapStore.getState().triggerZoomToFit();
       
-      await get().fetchQueryResults(sessionId);
-      
       set({ 
-        isLoading: true, 
         activeSessionId: sessionId,
         messages: existingSession.messages,
         isChatOpen: true,
-        isChatMinimized: false
+        isChatMinimized: false,
+        isLoading: false,
       });
-      
-      set({ isLoading: false });
       return;
     }
 
     const toastId = toast.loading("Loading session...");
     set({ isLoading: true, activeSessionId: sessionId });
     try {
-      const res = await fetch(`/api/adk-chat/sessions/${sessionId}`);
-      const data = await res.json();
-      if (data.messages) {
-        const auth = useAuthStore.getState();
-        const dbUserId = auth.user?.id || "";
-        const queryResults = dbUserId ? await queryResultService.fetchResultsBySession(dbUserId, sessionId) : [];
+      const auth = useAuthStore.getState();
+      const dbUserId = auth.user?.id || "";
 
+      const [sessionData, layers, queryResults] = await Promise.all([
+        fetch(`/api/adk-chat/sessions/${sessionId}`)
+          .then(async (r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+        fetchSessionLayers(sessionId),
+        dbUserId
+          ? queryResultService.fetchResultsBySession(dbUserId, sessionId).catch((err) => {
+              console.warn("[ChatStore] Failed to fetch query results (non-fatal):", err);
+              return [];
+            })
+          : Promise.resolve([]),
+      ]);
+
+      // Ignore stale responses if the user switched sessions while loading
+      if (get().activeSessionId !== sessionId) {
+        toast.dismiss(toastId);
+        return;
+      }
+
+      const loadedMessages = Array.isArray(sessionData?.messages) ? sessionData.messages : [];
+      const hasSessionOrLayers = Boolean(sessionData?.messages) || layers.length > 0;
+
+      if (hasSessionOrLayers) {
         set((state) => {
           const updatedSessions = state.sessions.map((s) =>
-            s.id === sessionId ? { ...s, messages: data.messages } : s
+            s.id === sessionId ? { ...s, messages: loadedMessages } : s
           );
           return {
             activeSessionId: sessionId,
-            messages: data.messages,
+            messages: loadedMessages,
             sessions: updatedSessions,
             isLoading: false,
             isChatOpen: true,
@@ -845,8 +903,7 @@ export const useChatStore = create<ChatState>((set, get) => {
           };
         });
 
-        // Load persisted layers for this session and render on map
-        const layers = await fetchSessionLayers(sessionId);
+        // Always render persisted layers for this session (even if chat messages are empty)
         if (layers.length > 0) {
           useMapStore.getState().setMapFeatures(layers);
           useMapStore.getState().triggerZoomToFit();
@@ -862,7 +919,9 @@ export const useChatStore = create<ChatState>((set, get) => {
       }
     } catch (e) {
       console.error("Failed to load ADK session history:", e);
-      set({ isLoading: false });
+      if (get().activeSessionId === sessionId) {
+        set({ isLoading: false });
+      }
       toast.error("Error loading session", { id: toastId });
     }
   },
@@ -949,12 +1008,15 @@ export const useChatStore = create<ChatState>((set, get) => {
           };
         });
 
-        // Load shared session layers if available
+        // Load shared session layers if available (hydrating any storage-backed layers directly)
         if (data.layers && Array.isArray(data.layers) && data.layers.length > 0) {
-          setSessionLayersCache(sessionId, data.layers);
-          useMapStore.getState().setMapFeatures(data.layers);
-          useMapStore.getState().triggerZoomToFit();
-          console.log(`[ChatStore] Loaded ${data.layers.length} layers for shared session ${shareId}`);
+          const { layers: hydratedLayers } = await hydrateStorageLayers(data.layers);
+          setSessionLayersCache(sessionId, hydratedLayers);
+          useMapStore.getState().setMapFeatures(hydratedLayers);
+          if (hydratedLayers.length > 0) {
+            useMapStore.getState().triggerZoomToFit();
+          }
+          console.log(`[ChatStore] Loaded ${hydratedLayers.length} layers for shared session ${shareId}`);
         } else {
           setSessionLayersCache(sessionId, []);
           useMapStore.getState().setMapFeatures([]);
@@ -1030,6 +1092,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       
       // Auto load the new active session if it changed
       const currentActiveId = get().activeSessionId;
+      saveActiveSessionId(currentActiveId);
       if (currentActiveId && currentActiveId !== sessionId) {
         get().loadSessionHistory(currentActiveId);
       } else if (!currentActiveId) {

@@ -50,6 +50,7 @@ class SafeDrawPolygonMode extends DrawPolygonMode {
 }
 import { useMapStore } from "@/stores/useMapStore";
 import { useChatStore } from "@/stores/useChatStore";
+import { saveLayer, syncAllLayers, extractLayerName } from "@/services/layerSyncService";
 import { createVisualizationLayer } from "@/utils/layerFactory";
 import { MapContextMenu } from "./MapContextMenu";
 import { MapSQLChat } from "./MapSQLChat";
@@ -576,7 +577,7 @@ export const DeckGLMap = () => {
     lat: number;
   } | null>(null);
 
-  const handledZoomTriggerRef = useRef(zoomTrigger);
+  const handledZoomTriggerRef = useRef(0);
 
   // Right-click context menu handler
   useEffect(() => {
@@ -1028,7 +1029,8 @@ export const DeckGLMap = () => {
             const fIdx = info.object.properties._featureIndex;
             const updated = [...mapFeatures];
             const targetLayer = normalizeGeoJson(updated[lIdx]);
-            if (targetLayer?.features && targetLayer.features.length > 1 && typeof fIdx === "number") {
+            const removedEntireLayer = !(targetLayer?.features && targetLayer.features.length > 1 && typeof fIdx === "number");
+            if (!removedEntireLayer) {
               const nextFeatures = targetLayer.features.filter((_: any, index: number) => index !== fIdx);
               updated[lIdx] = { ...targetLayer, features: nextFeatures };
             } else {
@@ -1037,6 +1039,20 @@ export const DeckGLMap = () => {
             setMapFeatures(updated);
             setSelectedLayerIndex(null);
             setHoverInfo(null);
+
+            const activeSessionId = useChatStore.getState().activeSessionId;
+            if (activeSessionId && !activeSessionId.startsWith("shared-")) {
+              if (removedEntireLayer) {
+                syncAllLayers(activeSessionId, updated).catch((e) =>
+                  console.warn("[DeckGLMap] Failed to sync layers after delete:", e),
+                );
+              } else {
+                const lName = extractLayerName(updated[lIdx]) || `Layer ${lIdx + 1}`;
+                saveLayer(activeSessionId, lIdx, lName, updated[lIdx], true, true).catch((e) =>
+                  console.warn("[DeckGLMap] Failed to save updated layer after delete:", e),
+                );
+              }
+            }
           } else if (interactionMode === "SELECT_LAYER") {
             const lIdx = info.object.properties._layerIndex;
             const featureCollection = mapFeatures[lIdx];
@@ -1129,6 +1145,7 @@ export const DeckGLMap = () => {
               return normalized ? { ...normalized, features: [...normalized.features] } : featureObj;
             });
 
+            const modifiedLayers = new Set<number>();
             updatedData.features.forEach((feature: any) => {
               const layerIndex = feature.properties?._layerIndex;
               const featureIndex = feature.properties?._featureIndex;
@@ -1143,10 +1160,25 @@ export const DeckGLMap = () => {
 
               if (updatedByLayer[layerIndex]?.features?.[featureIndex]) {
                 updatedByLayer[layerIndex].features[featureIndex] = nextFeature;
+                modifiedLayers.add(layerIndex);
               }
             });
 
             setMapFeatures(updatedByLayer);
+            if (editType !== "movePosition") {
+              const activeSessionId = useChatStore.getState().activeSessionId;
+              if (activeSessionId && !activeSessionId.startsWith("shared-")) {
+                modifiedLayers.forEach((lIdx) => {
+                  const layerObj = updatedByLayer[lIdx];
+                  if (layerObj) {
+                    const lName = extractLayerName(layerObj) || `Layer ${lIdx + 1}`;
+                    saveLayer(activeSessionId, lIdx, lName, layerObj, true, true).catch((e) =>
+                      console.warn("[DeckGLMap] Failed to persist edited layer:", e),
+                    );
+                  }
+                });
+              }
+            }
             return;
           }
 
@@ -1154,8 +1186,17 @@ export const DeckGLMap = () => {
           if (editType === "addFeature") {
             // Push to main features and clear draw layer
             const newFeature = updatedData.features[updatedData.features.length - 1];
-            setMapFeatures([...mapFeatures, { type: "FeatureCollection", features: [newFeature] }]);
+            const newLayerCollection = { type: "FeatureCollection", features: [newFeature] };
+            const newIndex = mapFeatures.length;
+            setMapFeatures([...mapFeatures, newLayerCollection]);
             setDrawFeatures({ type: "FeatureCollection", features: [] });
+            const activeSessionId = useChatStore.getState().activeSessionId;
+            if (activeSessionId && !activeSessionId.startsWith("shared-")) {
+              const lName = extractLayerName(newLayerCollection) || `Drawn Layer ${newIndex + 1}`;
+              saveLayer(activeSessionId, newIndex, lName, newLayerCollection).catch((e) =>
+                console.warn("[DeckGLMap] Failed to persist drawn layer:", e),
+              );
+            }
             // Keep mode active so user can draw more
           }
         },

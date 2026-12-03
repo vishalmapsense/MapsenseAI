@@ -21,11 +21,43 @@ export async function GET(req: NextRequest) {
       order: "desc",
     });
 
-    const sessions = (response.sessions || []).map((s: any) => ({
-      id: s.id,
-      title: s.state?.title || `Chat ${s.id.slice(-6)}`,
-      updatedAt: s.lastUpdateTime || Date.now(),
-    }));
+    const sessionsMap = new Map<
+      string,
+      { id: string; title: string; updatedAt: number }
+    >();
+
+    for (const s of response.sessions || []) {
+      const rawTitle = (s as any).state?.title;
+      sessionsMap.set(s.id, {
+        id: s.id,
+        title: typeof rawTitle === "string" && rawTitle.trim() ? rawTitle : `Chat ${s.id.slice(-6)}`,
+        updatedAt: s.lastUpdateTime || Date.now(),
+      });
+    }
+
+    // Also include sessions that saved layers in session_layers even before an ADK chat row exists
+    try {
+      const { data: layerSessions } = await supabase
+        .from("session_layers")
+        .select("session_id, layer_name, created_at")
+        .in("user_id", userIds)
+        .order("created_at", { ascending: false });
+
+      for (const row of layerSessions || []) {
+        if (!row?.session_id || sessionsMap.has(row.session_id)) continue;
+        sessionsMap.set(row.session_id, {
+          id: row.session_id,
+          title: row.layer_name || `Session ${row.session_id.slice(-6)}`,
+          updatedAt: row.created_at ? new Date(row.created_at).getTime() : Date.now(),
+        });
+      }
+    } catch (layerListErr) {
+      console.warn("[ADK Sessions List] session_layers fallback failed:", layerListErr);
+    }
+
+    const sessions = Array.from(sessionsMap.values()).sort(
+      (a, b) => b.updatedAt - a.updatedAt
+    );
 
     return NextResponse.json({ success: true, sessions });
   } catch (error: any) {
