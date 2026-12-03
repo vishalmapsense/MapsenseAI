@@ -109,6 +109,7 @@ export function normalizeEventForADK(raw: any): any {
 
 export class SupabaseSessionService extends BaseSessionService {
   private supabase: SupabaseClient;
+  private knownSessionIds = new Set<string>();
 
   constructor(customClient?: SupabaseClient) {
     super();
@@ -132,6 +133,7 @@ export class SupabaseSessionService extends BaseSessionService {
       .maybeSingle();
 
     if (existing) {
+      this.knownSessionIds.add(id);
       return this.getSession({ appName, userId, sessionId: id }) as Promise<Session>;
     }
 
@@ -148,6 +150,8 @@ export class SupabaseSessionService extends BaseSessionService {
 
     if (error) {
       console.error("[SupabaseSessionService] Error creating session in Supabase:", error);
+    } else {
+      this.knownSessionIds.add(id);
     }
 
     return createSession({
@@ -177,6 +181,8 @@ export class SupabaseSessionService extends BaseSessionService {
       if (sErr || !sessionData) {
         return undefined;
       }
+
+      this.knownSessionIds.add(sessionData.id);
 
       // If userId is provided, ensure session belongs to user (support comma-separated userIds for email/UUID)
       if (userId) {
@@ -322,6 +328,7 @@ export class SupabaseSessionService extends BaseSessionService {
   async deleteSession({
     sessionId,
   }: DeleteSessionRequest): Promise<void> {
+    this.knownSessionIds.delete(sessionId);
     try {
       // 1. Delete events
       await this.supabase.from("events").delete().eq("session_id", sessionId);
@@ -348,14 +355,54 @@ export class SupabaseSessionService extends BaseSessionService {
         ? new Date(event.timestamp).toISOString()
         : new Date().toISOString();
 
-      // Ensure session exists in Supabase before attaching event
-      const { data: existingSession } = await this.supabase
-        .from("sessions")
-        .select("id")
-        .eq("id", session.id)
-        .maybeSingle();
+      // Ensure session exists in Supabase only when not already verified in this runtime instance
+      if (!this.knownSessionIds.has(session.id)) {
+        const { data: existingSession } = await this.supabase
+          .from("sessions")
+          .select("id")
+          .eq("id", session.id)
+          .maybeSingle();
 
-      if (!existingSession) {
+        if (!existingSession) {
+          await this.supabase.from("sessions").insert({
+            id: session.id,
+            app_name: session.appName || "MapsenseADK",
+            user_id: session.userId,
+            state: session.state || {},
+            create_time: eventTimestamp,
+            update_time: eventTimestamp,
+          });
+        }
+        this.knownSessionIds.add(session.id);
+      }
+
+      const normalizedEvent = normalizeEventForADK(event);
+      const eventRow = {
+        id: eventId,
+        app_name: session.appName || "MapsenseADK",
+        user_id: session.userId,
+        session_id: session.id,
+        invocation_id: invocationId,
+        timestamp: eventTimestamp,
+        event_data: normalizedEvent,
+      };
+
+      // Persist event row and update session timestamp/state in parallel to cut per-event HTTP latency
+      const [{ error: initialEvtErr }, { error: sUpdateErr }] = await Promise.all([
+        this.supabase.from("events").insert(eventRow),
+        this.supabase
+          .from("sessions")
+          .update({
+            state: session.state || {},
+            update_time: eventTimestamp,
+          })
+          .eq("id", session.id),
+      ]);
+
+      let evtErr = initialEvtErr;
+      if (evtErr && evtErr.code === "23503") {
+        // Session was externally deleted; recreate once and retry event insert
+        this.knownSessionIds.delete(session.id);
         await this.supabase.from("sessions").insert({
           id: session.id,
           app_name: session.appName || "MapsenseADK",
@@ -364,32 +411,14 @@ export class SupabaseSessionService extends BaseSessionService {
           create_time: eventTimestamp,
           update_time: eventTimestamp,
         });
+        this.knownSessionIds.add(session.id);
+        const retryRes = await this.supabase.from("events").insert(eventRow);
+        evtErr = retryRes.error;
       }
-
-      // 1. Persist the event into Supabase events table (normalized)
-      const normalizedEvent = normalizeEventForADK(event);
-      const { error: evtErr } = await this.supabase.from("events").insert({
-        id: eventId,
-        app_name: session.appName || "MapsenseADK",
-        user_id: session.userId,
-        session_id: session.id,
-        invocation_id: invocationId,
-        timestamp: eventTimestamp,
-        event_data: normalizedEvent,
-      });
 
       if (evtErr) {
         console.error("[SupabaseSessionService] Error persisting event to Supabase:", evtErr);
       }
-
-      // 2. Update session state and update_time in sessions table
-      const { error: sUpdateErr } = await this.supabase
-        .from("sessions")
-        .update({
-          state: session.state || {},
-          update_time: eventTimestamp,
-        })
-        .eq("id", session.id);
 
       if (sUpdateErr) {
         console.error("[SupabaseSessionService] Error updating session state in Supabase:", sUpdateErr);

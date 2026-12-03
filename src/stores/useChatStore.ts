@@ -425,7 +425,14 @@ export const useChatStore = create<ChatState>((set, get) => {
                 const max = Math.max(...nums);
                 colSummaries.push(`${col} (num: ${min}..${max})`);
               } else {
-                const distinct = Array.from(new Set(vals.map(String))).slice(0, 3);
+                const distinct = Array.from(
+                  new Set(
+                    vals.map((v: any) => {
+                      const str = String(v);
+                      return str.length > 40 ? `${str.slice(0, 37)}...` : str;
+                    }),
+                  ),
+                ).slice(0, 3);
                 colSummaries.push(`${col} (${distinct.join(", ")})`);
               }
             });

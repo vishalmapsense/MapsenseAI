@@ -25,6 +25,7 @@ import { callMCPProcess } from "@/app/api/mcp/handlers/mapboxHandler";
 import { grantKey, GUARDED_TOOLS, resetToolCallCounters } from "@/agents/utils/toolGuardrail";
 import { SupabaseSessionService } from "@/services/supabaseSessionService";
 import { ADK_STREAM_EVENT, getAdkStreamChannelName } from "@/lib/adkStreamProtocol";
+import { isSimpleLocalFileLoadPrompt } from "@/lib/adkLocalFileFastPath";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -308,9 +309,10 @@ export async function POST(req: NextRequest) {
     sessionId: requestedSessionId,
     requestId,
   } = bodyData;
-  if (!messages || messages.length === 0) {
+  if (!messages || !Array.isArray(messages) || messages.length === 0) {
     return new Response(JSON.stringify({ error: "Missing messages" }), {
       status: 400,
+      headers: { "Content-Type": "application/json" },
     });
   }
 
@@ -464,9 +466,119 @@ export async function POST(req: NextRequest) {
         }
       };
 
+      let mcpToolsetsToClose: Array<{ close?: () => Promise<void> }> = [];
       let mcpToolsetRef: any = null;
 
       try {
+        // Fast-path pure browser local-file load requests so deployed serverless environments
+        // (AWS Amplify WEB_COMPUTE ~28-30s limit) never stall across 6-7 sequential LLM hops.
+        const pureLocalCheck = isSimpleLocalFileLoadPrompt(lastMessage);
+        if (pureLocalCheck.isPureLoad) {
+          const fileLines = pureLocalCheck.fileLines;
+          const labels = fileLines.map(
+            (f) => f.split("/").pop()?.replace(/\.[^/.]+$/, "") || "Local Layer",
+          );
+          sendEvent({
+            type: "status",
+            message: `Loading ${labels.join(", ")} in browser...`,
+          });
+
+          const userIds = [user.email, user.id].filter(Boolean) as string[];
+          let session = await globalSessionService.getSession({
+            appName: "MapsenseADK",
+            userId: userIds.join(","),
+            sessionId,
+          });
+          let activeTitle: string | undefined;
+          if (!session || (session.events && session.events.length === 0)) {
+            const firstBase =
+              fileLines[0]?.split("/").pop()?.slice(0, 28) || "Local File Layer";
+            activeTitle = `Load ${firstBase}`.slice(0, 35);
+            if (!session) {
+              session = await globalSessionService.createSession({
+                appName: "MapsenseADK",
+                userId,
+                sessionId,
+                state: { title: activeTitle },
+              });
+            } else {
+              await globalSessionService.appendEvent({
+                session,
+                event: {
+                  id: crypto.randomUUID(),
+                  invocationId: crypto.randomUUID(),
+                  timestamp: Date.now(),
+                  source: "system",
+                  actions: { stateDelta: { title: activeTitle } },
+                } as any,
+              });
+            }
+          }
+
+          await globalSessionService.appendEvent({
+            session,
+            event: {
+              id: crypto.randomUUID(),
+              invocationId: crypto.randomUUID(),
+              timestamp: Date.now(),
+              author: "user",
+              content: userContent,
+              actions: {},
+            } as any,
+          });
+
+          const fastCommands: MapCommand[] = fileLines.map((filePath, idx) => ({
+            type: "LOAD_URL",
+            payload: {
+              url: filePath,
+              label: labels[idx],
+            },
+          }));
+          fastCommands.push({ type: "FIT_BOUNDS", payload: {} });
+
+          const fileListMd = fileLines
+            .map((f) => `\`${f.split("/").pop() || f}\``)
+            .join(", ");
+          const responseText = `Loaded ${fileListMd} in your browser and fitted the map view to the dataset.\n\nYou can inspect rows in the **Query Results Panel** (for CSV/Parquet) or ask questions / run DuckDB SQL on this layer.`;
+
+          await globalSessionService.appendEvent({
+            session,
+            event: {
+              id: crypto.randomUUID(),
+              invocationId: crypto.randomUUID(),
+              timestamp: Date.now(),
+              author: "model",
+              content: { role: "model", parts: [{ text: responseText }] },
+              actions: {},
+            } as any,
+          });
+
+          sendEvent({ type: "stream", message: responseText });
+          sendEvent({ type: "status", message: "Finalizing response..." });
+          sendEvent({
+            type: "result",
+            data: {
+              content: { text: responseText, commands: [] },
+              toolCalls: fastCommands
+                .filter((c) => c.type === "LOAD_URL")
+                .map((c) => ({
+                  toolName: "map_load_url",
+                  arguments: c.payload,
+                  result: { status: "scheduled" },
+                })),
+              clientToolCommands: fastCommands,
+              attachedFiles: fileLines,
+              usage: {
+                promptTokenCount: 0,
+                candidatesTokenCount: 0,
+                totalTokenCount: 0,
+              },
+              title: activeTitle,
+            },
+          });
+          return;
+        }
+
         sendEvent({ type: "status", message: "Initializing ADK Agent..." });
 
         // Reset per-request tool call counters to prevent stale limits across requests
@@ -476,7 +588,14 @@ export async function POST(req: NextRequest) {
         const spatialBuffer: SpatialDataBuffer = [];
         // Shared buffer: tabular DuckDB query results intercepted here
         const tabularBuffer: TabularDataBuffer = [];
-        const { rootAgent, mapboxMcpToolset, spatialDataBuffer, tabularDataBuffer } =
+        const {
+          rootAgent,
+          mapboxMcpToolset,
+          playgMcpToolset,
+          playgroundMcpToolset,
+          spatialDataBuffer,
+          tabularDataBuffer,
+        } =
           await createADKAgent(
             effectiveApiKey,
             lastMessage,
@@ -485,6 +604,11 @@ export async function POST(req: NextRequest) {
             selectedModelId,
           );
         mcpToolsetRef = mapboxMcpToolset;
+        mcpToolsetsToClose = [
+          mapboxMcpToolset,
+          playgMcpToolset,
+          playgroundMcpToolset,
+        ].filter(Boolean) as Array<{ close?: () => Promise<void> }>;
         
         const resolveMcpResource = createMcpResourceResolver(mcpToolsetRef);
 
@@ -1460,12 +1584,18 @@ export async function POST(req: NextRequest) {
             await supabase.removeChannel(realtimeChannel);
           } catch {}
         }
-        if (mcpToolsetRef) {
-          try {
-            await mcpToolsetRef.close();
-          } catch (e) {
-            console.error("Failed to close MCP Toolset", e);
-          }
+        if (mcpToolsetsToClose.length > 0) {
+          await Promise.allSettled(
+            mcpToolsetsToClose.map(async (toolset) => {
+              if (toolset && typeof toolset.close === "function") {
+                try {
+                  await toolset.close();
+                } catch (e) {
+                  console.error("Failed to close MCP Toolset", e);
+                }
+              }
+            }),
+          );
         }
         safeCloseStream();
       }

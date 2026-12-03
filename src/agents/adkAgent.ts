@@ -471,7 +471,7 @@ const PLANNER_AGENT_SKILL =
   "   Q7: Does it need MULTIPLE steps (e.g., fetch data THEN display)?\n" +
   "       → YES → Sequential: data agent first → map_ui_agent → verifying_agent\n" +
   "\n" +
-  "Step 2: After work agent returns → ALWAYS send to verifying_agent.\n" +
+  "Step 2: After work agent returns → send to verifying_agent (FAST EXCEPTION: for [ATTACHED_LOCAL_FILES] local-file:// or [MAP_SQL_CONTEXT] when duckdb_agent / map_ui_agent succeeded without errors, it may answer directly without transferring to verifying_agent to avoid serverless timeouts).\n" +
   "Step 3: If verifying_agent says INCOMPLETE → route to correct agent → verify again.\n" +
   "\n" +
   "SCENARIO EXAMPLES (memorize these patterns):\n" +
@@ -1017,7 +1017,15 @@ export function createADKAgent(
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
           console.log(`[Mapbox MCP] Connecting to hosted endpoint (${this.hostedUrl}, attempt ${attempt}/2)...`);
-          const tools = await super.getTools(context);
+          const tools = await Promise.race([
+            super.getTools(context),
+            new Promise<never>((_, reject) =>
+              setTimeout(
+                () => reject(new Error("Mapbox MCP connection timed out after 10000ms")),
+                10000,
+              ),
+            ),
+          ]);
           if (tools && tools.length > 0) {
             const filtered = tools.filter((t: any) => !this.disallowed.has(t.name));
             console.log(
@@ -1069,6 +1077,13 @@ export function createADKAgent(
         `Hosted (${hostedErrors.join(" | ")})`;
       console.error("❌ [Mapbox MCP] Unable to load Mapbox tools:", this.lastLoadError);
       return [];
+    }
+
+    override async close(): Promise<void> {
+      await Promise.allSettled([
+        super.close(),
+        this.fallbackToolset ? this.fallbackToolset.close() : Promise.resolve(),
+      ]);
     }
   }
 
@@ -1170,7 +1185,15 @@ export function createADKAgent(
       // 1. Try Primary connection (Hosted endpoint when PLAYG_MCP_URL is configured, else stdio)
       try {
         console.log(`[Playg MCP - ${this.label}] Connecting...`);
-        const tools = await super.getTools(context);
+        const tools = await Promise.race([
+          super.getTools(context),
+          new Promise<never>((_, reject) =>
+            setTimeout(
+              () => reject(new Error(`Playg MCP (${this.label}) connection timed out after 10000ms`)),
+              10000,
+            ),
+          ),
+        ]);
         if (tools && tools.length > 0) {
           const result = this.filterAndCache(tools);
           console.log(
@@ -1215,6 +1238,13 @@ export function createADKAgent(
       }
 
       return [];
+    }
+
+    override async close(): Promise<void> {
+      await Promise.allSettled([
+        super.close(),
+        this.fallbackToolset ? this.fallbackToolset.close() : Promise.resolve(),
+      ]);
     }
   }
 
@@ -1275,12 +1305,25 @@ export function createADKAgent(
   const fallbackPlaygParams = playgHttpParams ? playgStdioParams : undefined;
   const isPlaygEnabled = Boolean(playgHttpParams || playgStdioParams);
 
+  const hasAttachedBrowserLocalFile = Boolean(
+    userPrompt && /\[ATTACHED_LOCAL_FILES\][\s\S]*local-file:\/\//i.test(userPrompt),
+  );
+  const strippedPromptForPlaygCheck = (userPrompt || "")
+    .replace(/\[ATTACHED_LOCAL_FILES\][\s\S]*?\[\/ATTACHED_LOCAL_FILES\]/gi, "")
+    .replace(/\[ACTIVE_MAP_LAYERS\][\s\S]*?\[\/ACTIVE_MAP_LAYERS\]/gi, "")
+    .replace(/\[ATTACHED_BOUNDARY_CONTEXT\][\s\S]*?\[\/ATTACHED_BOUNDARY_CONTEXT\]/gi, "")
+    .replace(/\[MAP_SQL_CONTEXT\][\s\S]*?\[\/MAP_SQL_CONTEXT\]/gi, "");
+  const hasRemoteHttpForDuckDb = /https?:\/\//i.test(strippedPromptForPlaygCheck);
+  // Skip hosted Playg MCP handshake for pure browser local-file DuckDB queries (~5s saved & avoids serverless SSE hangs)
+  const isDuckDbPlaygEnabled =
+    isPlaygEnabled && !(hasAttachedBrowserLocalFile && !hasRemoteHttpForDuckDb);
+
   const playgMcpToolset = new DynamicPlaygMCPToolset(
     primaryPlaygParams,
     fallbackPlaygParams,
     [],
     "DuckDB",
-    isPlaygEnabled,
+    isDuckDbPlaygEnabled,
   );
 
   // Filtered Playg toolset for playground_agent (removes run_duck_db_queries so it never attempts backend SQL)
@@ -1916,7 +1959,8 @@ EXECUTION RULES:
 - Only call run_duck_db_queries if the analysis explicitly requires backend processing or massive remote files not suited for the browser.
 - Return a clear technical summary of what the query did and key findings.
 - DO NOT reproduce all data rows in your response — the system sends results to the client automatically.
-- When you finish your tool call(s), call transfer_to_agent(agentName="planner_agent") so 'planner_agent' hands off to 'verifying_agent' for the final user summary (or return a concise analytical summary directly if needed — never return an empty response).
+- FAST-RESPONSE RULE (CRITICAL FOR SERVERLESS / LOCAL FILES): For [ATTACHED_LOCAL_FILES] ('local-file://...') or [MAP_SQL_CONTEXT] client queries where run_client_duckdb_query (and any requested map_style_layer) succeeded WITHOUT error, respond concisely and directly to the user immediately — DO NOT transfer back to 'planner_agent' or 'verifying_agent'.
+- Only for multi-step / failed / backend remote queries that need another specialist, call transfer_to_agent(agentName="planner_agent") (never return an empty response).
 - If the user asks a new question outside DuckDB SQL/styling, call transfer_to_agent(agentName="planner_agent").
 ${LANG_RULE}
 ${HITL_RULE}
@@ -1957,7 +2001,7 @@ EXECUTION RULES:
 - You will receive coordinates, spatial data URLs, and context from the conversation history.
 - Use the appropriate map tool with the correct arguments (lat, lng, zoom, url, etc.).
 - If a previous agent provided a user-given HTTP URL or 'local-file://' reference to display, use 'map_load_url'. If it returned mapbox:// or Response_URL, DO NOT use map_load_url — the system auto-renders those.
-- After your tool call succeeds, call transfer_to_agent(agentName="planner_agent") so 'planner_agent' invokes 'verifying_agent', OR return a clear user-friendly confirmation summary of the actions performed (never return an empty response).
+- FAST-RESPONSE RULE FOR LOCAL FILES ('local-file://'): After map_load_url (and map_fit_bounds if needed) or map_style_layer succeeds cleanly on a local file or single-step map command with NO error, return a concise confirmation summary directly to the user immediately — DO NOT transfer back to 'planner_agent' or 'verifying_agent'. Only call transfer_to_agent(agentName="planner_agent") for multi-step cross-agent tasks or if another agent is needed (never return an empty response).
 - If the user asks a question requiring another agent (e.g., geocoding, SQL query, zip boundary), call transfer_to_agent(agentName="planner_agent").
 - If a tool call fails, try again with corrected arguments (max 2 retries).
 ${LANG_RULE}
@@ -2079,7 +2123,7 @@ These tools belong EXCLUSIVELY to map_ui_agent. NEVER route these to mapbox_agen
 → map_split_polygon, map_merge_polygons, map_select_layer
 
 STEP 2 — VERIFY COMPLETION:
-After the work agent returns its summary, ALWAYS transfer to 'verifying_agent' using the \`verifying_agent\` tool to check if the work is complete.
+After the work agent returns its summary, transfer to 'verifying_agent' using the \`verifying_agent\` tool to check if the work is complete — EXCEPT for [ATTACHED_LOCAL_FILES] ('local-file://') or [MAP_SQL_CONTEXT] where the work agent already succeeded cleanly without errors, in which case return the final confirmation directly.
 
 STEP 3 — HANDLE INCOMPLETE WORK:
 If verifying_agent responds with "INCOMPLETE: ...", read what's missing and route to the correct work agent to fix it using their transfer tool. Then send back to verifying_agent again.
@@ -2142,6 +2186,7 @@ ${AGENT_SAFETY_STAND_RULE}`,
     rootAgent,
     mapboxMcpToolset,
     playgMcpToolset,
+    playgroundMcpToolset,
     spatialDataBuffer: _spatialBuffer,
     tabularDataBuffer: _tabularBuffer,
   };
