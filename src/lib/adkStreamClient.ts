@@ -138,10 +138,25 @@ export async function streamAdkChat(options: StreamAdkChatOptions): Promise<any>
 
     if (!response.ok) {
       let apiError = defaultHttpError;
-      try {
-        const errorData = await response.json();
-        if (errorData.error) apiError = errorData.error;
-      } catch {}
+      const rawBody = await response.text().catch(() => "");
+      let parsedJsonError = false;
+      if (rawBody) {
+        try {
+          const errorData = JSON.parse(rawBody);
+          if (errorData?.error || errorData?.message) {
+            apiError = errorData.error || errorData.message;
+            parsedJsonError = true;
+          }
+        } catch {}
+      }
+      if (!parsedJsonError) {
+        if (response.status === 504) {
+          apiError =
+            "Server timed out (HTTP 504) — request exceeded the hosting 30s limit. Please retry or narrow the query.";
+        } else {
+          apiError = `${defaultHttpError} (HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""})`;
+        }
+      }
       onHttpErrorToast?.(apiError);
       throw new Error(apiError);
     }
