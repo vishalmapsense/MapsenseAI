@@ -309,7 +309,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
   const [filter, setFilter] = useState<"all" | "free" | "paid">("all");
   const [cachedShares, setCachedShares] = useState<ChatSession[]>([]);
   const { layout, setLayout } = useSidebarStore();
-  const { user, accountProfile, isImpersonating, actingAs } = useAuthStore();
+  const { user, accountProfile, isImpersonating } = useAuthStore();
   const { theme, setTheme } = useTheme();
   const { mySharedSessions, fetchMySharedSessions, toggleShareStatus, deleteSharedSession, sessions, clearSharedSessionCache } = useChatStore();
 
@@ -900,11 +900,6 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                             </div>
 
                             <div className="space-y-3">
-                              {isImpersonating && actingAs && (
-                                <div className="px-3 py-2 rounded-lg border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/70 dark:bg-indigo-500/10 text-[11px] text-indigo-700 dark:text-indigo-300">
-                                  Viewing <span className="font-semibold">{actingAs.fullName}</span>&apos;s shared chats in read-only mode.
-                                </div>
-                              )}
                               {isFetchingShares ? (
                                 <div className="text-center py-8 text-sm text-zinc-500 flex items-center justify-center gap-2">
                                   <div className="w-4 h-4 border-2 border-zinc-300 border-t-blue-500 rounded-full animate-spin" />
