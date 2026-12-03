@@ -2,10 +2,10 @@ import React, { useEffect, useRef, useState } from "react";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { ChatMessage } from "@/types/mcp.types";
 import { cn } from "@/lib/utils";
-import { User, Map, Bot, Pencil, X, Check, Loader2, CheckCircle2, Zap, Sparkles } from "lucide-react";
+import { User, Map, Bot, Pencil, X, Check, Loader2, CheckCircle2, AlertCircle, ShieldAlert, Zap, Sparkles } from "lucide-react";
 import { useChatStore } from "@/stores/useChatStore";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { AgentEventInfo } from "@/types/mcp.types";
+import type { AgentEventInfo, AgentFailureTrace } from "@/types/mcp.types";
 import { cleanMessageContent, isInternalOrEmptyMessage } from "@/utils/messageCleaner";
 
 interface ChatMessageListProps {
@@ -133,58 +133,112 @@ const extractOptionButtons = (message: ChatMessage): string[] => {
   return options.slice(0, 6);
 };
 
-export const renderAgentEvents = (events: AgentEventInfo[] | undefined, isLoading: boolean = false) => {
-  if (!events || events.length === 0) return null;
-  
+export interface RenderAgentEventsOptions {
+  errors?: AgentFailureTrace[];
+  durationMs?: number;
+  modelId?: string;
+  invocationId?: string;
+}
+
+export const renderAgentEvents = (
+  events: AgentEventInfo[] | undefined,
+  isLoading: boolean = false,
+  options?: RenderAgentEventsOptions,
+) => {
+  const failureTraces = options?.errors || [];
+  if ((!events || events.length === 0) && failureTraces.length === 0) return null;
+
   const timelineEvents: any[] = [];
-  events.forEach(evt => {
+  (events || []).forEach((evt) => {
     if (evt.type === "completion") {
-      const lastCall = timelineEvents.slice().reverse().find(e => e.agentName === evt.agentName);
+      const lastCall = timelineEvents
+        .slice()
+        .reverse()
+        .find((e) => e.agentName === evt.agentName && e.type !== "error");
       if (lastCall) {
         lastCall.tokens = evt.tokens;
         lastCall.isCompleted = true;
       } else {
-        timelineEvents.push({ ...evt, isCompleted: true, description: "Finished thinking" });
+        timelineEvents.push({
+          ...evt,
+          isCompleted: true,
+          description: evt.description || "Finished thinking",
+        });
       }
     } else {
-      timelineEvents.push({ ...evt, isCompleted: false });
+      timelineEvents.push({ ...evt, isCompleted: evt.type !== "error" ? false : true });
     }
   });
 
   if (!isLoading) {
-    timelineEvents.forEach(e => e.isCompleted = true);
+    timelineEvents.forEach((e) => {
+      e.isCompleted = true;
+    });
   }
 
-  const renderTimelineItem = (evt: any, i: number, isLast: boolean, compact: boolean = false) => (
-    <div key={i} className="relative flex items-start gap-2 mb-2 last:mb-0">
-      {!isLast && (
-        <div className="absolute left-[5px] top-4 bottom-[-10px] w-[2px] bg-border/50" />
-      )}
-      
-      <div className="relative z-10 flex items-center justify-center bg-background rounded-full mt-0.5">
-        {!evt.isCompleted && isLoading ? (
-          <Loader2 className={cn("text-primary opacity-70 animate-spin", compact ? "w-3 h-3" : "w-3.5 h-3.5")} />
-        ) : (
-          <CheckCircle2 className={cn("text-green-500 opacity-80", compact ? "w-3 h-3" : "w-3.5 h-3.5")} />
-        )}
-      </div>
+  const errorEventsCount = timelineEvents.filter(
+    (e) => e.type === "error" || e.status === "error" || e.status === "blocked",
+  ).length;
+  const totalFailureCount = Math.max(errorEventsCount, failureTraces.length);
 
-      <div className="flex flex-col flex-1 w-full overflow-hidden">
-        <div className="flex items-center gap-1.5 w-full">
-          <span className={cn("font-semibold text-primary shrink-0", compact ? "text-[10px]" : "text-[11px]")}>{evt.agentName}</span>
-          <span className={cn("opacity-80 text-foreground/80 truncate", compact ? "text-[10px]" : "text-[11px]")} title={evt.description}>
-            {evt.description}
-          </span>
-          {evt.tokens && (
-            <span className={cn("ml-auto flex items-center gap-0.5 font-medium px-1.5 py-0.5 rounded-full bg-green-500/10 text-green-600 dark:text-green-400 border border-green-500/20 whitespace-nowrap shrink-0", compact ? "text-[8px]" : "text-[9px]")}>
-              <Zap className={compact ? "w-2 h-2" : "w-2.5 h-2.5"} />
-              {evt.tokens}
+  const renderTimelineItem = (evt: any, i: number, isLast: boolean, compact: boolean = false) => {
+    const isBlocked = evt.status === "blocked";
+    const isErr = evt.type === "error" || evt.status === "error" || isBlocked;
+
+    return (
+      <div key={i} className="relative flex items-start gap-2 mb-2 last:mb-0">
+        {!isLast && (
+          <div className="absolute left-[5px] top-4 bottom-[-10px] w-[2px] bg-border/50" />
+        )}
+
+        <div className="relative z-10 flex items-center justify-center bg-background rounded-full mt-0.5">
+          {!evt.isCompleted && isLoading ? (
+            <Loader2 className={cn("text-primary opacity-70 animate-spin", compact ? "w-3 h-3" : "w-3.5 h-3.5")} />
+          ) : isBlocked ? (
+            <ShieldAlert className={cn("text-amber-500 opacity-90", compact ? "w-3 h-3" : "w-3.5 h-3.5")} />
+          ) : isErr ? (
+            <AlertCircle className={cn("text-destructive opacity-90", compact ? "w-3 h-3" : "w-3.5 h-3.5")} />
+          ) : (
+            <CheckCircle2 className={cn("text-green-500 opacity-80", compact ? "w-3 h-3" : "w-3.5 h-3.5")} />
+          )}
+        </div>
+
+        <div className="flex flex-col flex-1 w-full overflow-hidden">
+          <div className="flex items-center gap-1.5 w-full">
+            <span className={cn("font-semibold shrink-0", isErr ? "text-destructive" : "text-primary", compact ? "text-[10px]" : "text-[11px]")}>
+              {evt.agentName}
             </span>
+            <span
+              className={cn(
+                "opacity-85 truncate",
+                isErr ? "text-destructive/90" : "text-foreground/80",
+                compact ? "text-[10px]" : "text-[11px]",
+              )}
+              title={evt.errorMessage || evt.description}
+            >
+              {evt.description}
+            </span>
+            {evt.errorCode && (
+              <span className={cn("font-mono px-1 py-0.2 rounded bg-destructive/10 text-destructive border border-destructive/20 shrink-0", compact ? "text-[8px]" : "text-[9px]")}>
+                {evt.errorCode}
+              </span>
+            )}
+            {evt.tokens && (
+              <span className={cn("ml-auto flex items-center gap-0.5 font-medium px-1.5 py-0.5 rounded-full bg-green-500/10 text-green-600 dark:text-green-400 border border-green-500/20 whitespace-nowrap shrink-0", compact ? "text-[8px]" : "text-[9px]")}>
+                <Zap className={compact ? "w-2 h-2" : "w-2.5 h-2.5"} />
+                {evt.tokens}
+              </span>
+            )}
+          </div>
+          {isErr && evt.errorMessage && evt.errorMessage.length > 60 && (
+            <div className="mt-1 text-[9.5px] font-mono bg-destructive/5 border border-destructive/20 rounded px-2 py-1 text-destructive/90 break-words [overflow-wrap:anywhere]">
+              {evt.errorMessage}
+            </div>
           )}
         </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   if (isLoading) {
     return (
@@ -194,14 +248,142 @@ export const renderAgentEvents = (events: AgentEventInfo[] | undefined, isLoadin
     );
   }
 
+  const durationLabel =
+    typeof options?.durationMs === "number" && options.durationMs > 0
+      ? options.durationMs >= 1000
+        ? `${(options.durationMs / 1000).toFixed(1)}s`
+        : `${options.durationMs}ms`
+      : null;
+
   return (
-    <details className="mb-3 text-[10px] text-muted-foreground opacity-90 border border-border/50 rounded-md bg-background/20 group">
+    <details
+      className={cn(
+        "mb-3 text-[10px] text-muted-foreground opacity-90 border rounded-md bg-background/20 group",
+        totalFailureCount > 0 ? "border-destructive/40 bg-destructive/5" : "border-border/50",
+      )}
+    >
       <summary className="font-semibold text-foreground/70 cursor-pointer flex items-center gap-1.5 select-none hover:text-foreground/90 transition-colors list-none p-1.5 [&::-webkit-details-marker]:hidden">
         <span className="text-[7px] transition-transform group-open:rotate-90">▶</span>
-        Agent Trace ({timelineEvents.length} events)
+        <span>Agent Trace ({timelineEvents.length} events)</span>
+        {totalFailureCount > 0 && (
+          <span className="px-1.5 py-0.2 rounded-full bg-destructive/15 text-destructive border border-destructive/30 text-[8.5px] font-semibold">
+            {totalFailureCount} error{totalFailureCount > 1 ? "s" : ""}
+          </span>
+        )}
+        {(durationLabel || options?.modelId) && (
+          <span className="ml-auto text-[8.5px] font-normal text-muted-foreground/75 truncate">
+            {[durationLabel, options?.modelId].filter(Boolean).join(" • ")}
+          </span>
+        )}
       </summary>
       <div className="flex flex-col p-1.5 pt-0 border-t border-border/30 mt-1 pl-2">
-        {timelineEvents.map((evt, i) => renderTimelineItem(evt, i, i === timelineEvents.length - 1, true))}
+        {timelineEvents.map((evt, i) =>
+          renderTimelineItem(evt, i, i === timelineEvents.length - 1 && failureTraces.length === 0, true),
+        )}
+        {failureTraces.length > 0 && (
+          <details className="mt-1.5 border border-destructive/30 rounded bg-destructive/5 p-1.5">
+            <summary className="cursor-pointer font-semibold text-destructive text-[9.5px] select-none">
+              Developer Failure Debug ({failureTraces.length})
+            </summary>
+            <div className="flex flex-col gap-1.5 mt-1.5">
+              {failureTraces.map((f, idx) => (
+                <div key={f.id || idx} className="text-[9px] font-mono bg-background/60 border border-destructive/20 rounded p-1.5 flex flex-col gap-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-bold text-destructive">{f.agentName}</span>
+                    <span className="px-1 rounded bg-destructive/15 text-destructive">{f.errorCode}</span>
+                    <span className="px-1 rounded bg-muted text-muted-foreground">{f.phase}</span>
+                    {f.toolName && <span className="text-foreground/80">tool: {f.toolName}</span>}
+                    {f.httpStatus && <span className="text-destructive">HTTP {f.httpStatus}</span>}
+                    {f.recoverable !== undefined && (
+                      <span className="text-muted-foreground">
+                        {f.recoverable ? "(recoverable)" : "(fatal)"}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-foreground/90 break-words [overflow-wrap:anywhere]">{f.message}</div>
+                  {f.diagnostic && (
+                    <div className="text-muted-foreground break-words [overflow-wrap:anywhere]">
+                      Diagnostic: {f.diagnostic}
+                    </div>
+                  )}
+                  {f.stack && (
+                    <pre className="text-[8px] text-muted-foreground/80 overflow-x-auto whitespace-pre-wrap mt-0.5 max-h-24 overflow-y-auto">
+                      {f.stack}
+                    </pre>
+                  )}
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
+      </div>
+    </details>
+  );
+};
+
+export const renderMapActions = (message: ChatMessage) => {
+  const hasActions = Boolean(message.mapActions?.length || message.executionMessages?.length);
+  if (!hasActions) return null;
+
+  const actions = message.mapActions || [];
+  const execMsgs = message.executionMessages || [];
+  const count = actions.length > 0 ? actions.length : execMsgs.length;
+  const failedCount =
+    actions.length > 0
+      ? actions.filter((a) => !a.success).length
+      : execMsgs.filter((m) => m.startsWith("❌")).length;
+
+  return (
+    <details
+      className={cn(
+        "mt-2 text-[9px] text-muted-foreground opacity-85 border-t pt-2 group max-w-full",
+        failedCount > 0 ? "border-destructive/40" : "border-border/50",
+      )}
+    >
+      <summary className="font-semibold text-foreground/70 cursor-pointer flex items-center gap-1.5 select-none hover:text-foreground/90 transition-colors list-none [&::-webkit-details-marker]:hidden">
+        <span className="text-[7px] transition-transform group-open:rotate-90">▶</span>
+        <span>Map Actions ({count})</span>
+        {failedCount > 0 && (
+          <span className="px-1.5 py-0.2 rounded-full bg-destructive/15 text-destructive border border-destructive/30 text-[8px] font-semibold">
+            {failedCount} failed
+          </span>
+        )}
+      </summary>
+      <div className="flex flex-col gap-1 mt-1.5 pl-3 border-l-2 border-border/30 ml-1 py-0.5 max-w-full min-w-0">
+        {actions.length > 0
+          ? actions.map((action, i) => (
+              <div key={i} className="flex flex-col gap-0.5">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span>{action.success ? "✅" : "❌"}</span>
+                  <span className="font-mono text-[8.5px] px-1 rounded bg-muted text-foreground/80">
+                    {action.commandType}
+                  </span>
+                  <span
+                    className={cn(
+                      "break-words [overflow-wrap:anywhere]",
+                      !action.success && "text-destructive",
+                    )}
+                  >
+                    {action.message}
+                  </span>
+                  {action.durationMs !== undefined && (
+                    <span className="ml-auto text-[8px] text-muted-foreground/70 font-mono">
+                      {action.durationMs}ms
+                    </span>
+                  )}
+                </div>
+                {!action.success && action.error && action.error !== action.message && (
+                  <span className="text-[8.5px] font-mono text-destructive/90 pl-4 break-words [overflow-wrap:anywhere]">
+                    {action.error}
+                  </span>
+                )}
+              </div>
+            ))
+          : execMsgs.map((msg, i) => (
+              <span key={i} className="break-all [overflow-wrap:anywhere]">
+                {msg}
+              </span>
+            ))}
       </div>
     </details>
   );
@@ -338,7 +520,12 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({ messages, aiNa
                 )
               ) : (
                 <>
-                  {renderAgentEvents(message.agentEvents, false)}
+                  {renderAgentEvents(message.agentEvents, false, {
+                    errors: message.errors,
+                    durationMs: message.durationMs,
+                    modelId: message.modelId,
+                    invocationId: message.invocationId,
+                  })}
                   <div className="w-full opacity-100 min-w-0 max-w-full break-words [overflow-wrap:anywhere]">
                     <MarkdownRenderer content={cleanMessageContent(message.content) || "*(No text provided)*"} />
                   </div>
@@ -361,19 +548,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({ messages, aiNa
                     </div>
                   )}
 
-                  {message.executionMessages && (
-                    <details className="mt-2 text-[9px] text-muted-foreground opacity-80 border-t border-border/50 pt-2 group max-w-full">
-                      <summary className="font-semibold text-foreground/70 cursor-pointer flex items-center gap-1.5 select-none hover:text-foreground/90 transition-colors list-none [&::-webkit-details-marker]:hidden">
-                        <span className="text-[7px] transition-transform group-open:rotate-90">▶</span>
-                        Map Actions ({message.executionMessages.length})
-                      </summary>
-                      <div className="flex flex-col gap-0.5 mt-1.5 pl-3 border-l-2 border-border/30 ml-1 py-0.5 max-w-full min-w-0">
-                        {message.executionMessages.map((msg, i) => (
-                          <span key={i} className="break-all [overflow-wrap:anywhere]">{msg}</span>
-                        ))}
-                      </div>
-                    </details>
-                  )}
+                  {renderMapActions(message)}
                 </>
               )}
             </div>

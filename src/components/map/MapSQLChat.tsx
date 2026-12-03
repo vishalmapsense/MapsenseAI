@@ -11,7 +11,7 @@ import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip
 import { toast } from "sonner";
 import type { ChatMessage } from "@/types/mcp.types";
 import { cleanMessageContent, isInternalOrEmptyMessage } from "@/utils/messageCleaner";
-import { renderAgentEvents } from "@/components/chat/ChatMessageList";
+import { renderAgentEvents, renderMapActions } from "@/components/chat/ChatMessageList";
 
 const getLayerInfo = (featureObj: any, idx: number) => {
   if (!featureObj) return { name: `layer_${idx + 1}`, count: 0, props: {} };
@@ -794,8 +794,14 @@ const MessageBubble = ({ message }: { message: ChatMessage }) => {
         <Bot className="w-3.5 h-3.5 text-cyan-500" />
       </div>
       <div className="flex-1 bg-background/95 dark:bg-card/95 backdrop-blur-xl border border-border/70 dark:border-border/60 shadow-lg shadow-black/15 rounded-2xl rounded-tl-sm px-3.5 py-2.5 text-[12px] text-foreground leading-relaxed prose-sm [&_pre]:text-[10.5px] [&_code]:text-[10.5px] [&_table]:text-[10.5px] [&_p]:my-1 [&_ul]:my-1 [&_ol]:my-1 [&_h1]:text-xs [&_h2]:text-xs [&_h3]:text-[11px] overflow-hidden">
-        {renderAgentEvents(message.agentEvents, false)}
+        {renderAgentEvents(message.agentEvents, false, {
+          errors: message.errors,
+          durationMs: message.durationMs,
+          modelId: message.modelId,
+          invocationId: message.invocationId,
+        })}
         <MarkdownRenderer content={cleanMessageContent(message.content)} />
+        {renderMapActions(message)}
       </div>
     </div>
   );

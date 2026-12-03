@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { globalSessionService } from "../../route";
 import { createClient } from "@/utils/supabase/server";
 import { cookies } from "next/headers";
-import { cleanMessageContent, isInternalOrEmptyMessage } from "@/utils/messageCleaner";
+import { reconstructSessionHistory } from "@/lib/agentTraceUtils";
 
 export async function GET(
   req: NextRequest,
@@ -20,43 +20,49 @@ export async function GET(
     }
     
     const userIds = [user.email, user.id].filter(Boolean) as string[];
+    const svc = globalSessionService as any;
 
-    const session = await globalSessionService.getSession({
-      appName: "MapsenseADK",
-      userId: userIds.join(","),
-      sessionId,
-    });
+    const loaded =
+      typeof svc.getSessionWithRawEvents === "function"
+        ? await svc.getSessionWithRawEvents({
+            appName: "MapsenseADK",
+            userId: userIds.join(","),
+            sessionId,
+          })
+        : await globalSessionService
+            .getSession({
+              appName: "MapsenseADK",
+              userId: userIds.join(","),
+              sessionId,
+            })
+            .then((session) =>
+              session ? { session, rawEvents: session.events || [] } : undefined,
+            );
 
-    if (!session) {
+    if (!loaded) {
       // Return empty messages instead of hard 404 to gracefully support new/unsaved sessions
-      return NextResponse.json({ success: true, messages: [] });
+      return NextResponse.json({
+        success: true,
+        sessionId,
+        messages: [],
+        traces: [],
+        mapActions: [],
+        failureTraces: [],
+      });
     }
 
-    const messages: any[] = [];
-    if (session.events && Array.isArray(session.events)) {
-      for (const event of session.events) {
-        if (event.content && event.content.parts) {
-          let text = "";
-          for (const part of event.content.parts) {
-            if (part.text) text += part.text;
-          }
-          if (text) {
-            const role = event.author === "user" ? "user" : "assistant";
-            const cleaned = cleanMessageContent(text);
-            if (cleaned && !isInternalOrEmptyMessage(role, text)) {
-              messages.push({
-                id: event.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-                role,
-                content: cleaned,
-                timestamp: event.timestamp || Date.now(),
-              });
-            }
-          }
-        }
-      }
-    }
+    const { messages, traces, mapActions, failureTraces } = reconstructSessionHistory(
+      loaded.rawEvents,
+    );
 
-    return NextResponse.json({ success: true, sessionId, messages });
+    return NextResponse.json({
+      success: true,
+      sessionId,
+      messages,
+      traces,
+      mapActions,
+      failureTraces,
+    });
   } catch (error: any) {
     console.error("[ADK Session History Error]", error);
     return NextResponse.json(
@@ -104,41 +110,63 @@ export async function DELETE(
     }
 
     if (sessionId === "all") {
-      // Delete layers for all sessions first
-      const { error: layerDeleteError } = await supabase
+      const svc = globalSessionService as any;
+      const deleteLayersPromise = supabase
         .from("session_layers")
         .delete()
         .in("user_id", userIds);
-      if (layerDeleteError) console.error("Failed to delete all session layers:", layerDeleteError);
+      const deleteQueryResultsPromise = supabase
+        .from("query_results")
+        .delete()
+        .in("user_id", userIds);
 
-      // Fetch all sessions to delete them individually (ADK does not provide deleteAll)
-      const response = await globalSessionService.listSessions({
-        appName: "MapsenseADK",
-        userId: userIds.join(","),
-      });
-      const sessions = response.sessions || [];
-      for (const s of sessions) {
-        await globalSessionService.deleteSession({
+      if (typeof svc.deleteAllSessionsForUser === "function") {
+        await Promise.all([
+          deleteLayersPromise,
+          deleteQueryResultsPromise,
+          svc.deleteAllSessionsForUser(userIds, true),
+        ]);
+      } else {
+        await Promise.all([deleteLayersPromise, deleteQueryResultsPromise]);
+        const response = await globalSessionService.listSessions({
           appName: "MapsenseADK",
-          userId,
-          sessionId: s.id,
+          userId: userIds.join(","),
         });
+        const sessions = response.sessions || [];
+        await Promise.all(
+          sessions.map((s) =>
+            globalSessionService.deleteSession({
+              appName: "MapsenseADK",
+              userId,
+              sessionId: s.id,
+            }),
+          ),
+        );
       }
       return NextResponse.json({ success: true, message: "All sessions deleted" });
     } else {
-      // Delete layers for this specific session
-      const { error: layerDeleteError } = await supabase
-        .from("session_layers")
-        .delete()
-        .in("user_id", userIds)
-        .eq("session_id", sessionId);
-      if (layerDeleteError) console.error("Failed to delete session layers:", layerDeleteError);
-
-      await globalSessionService.deleteSession({
-        appName: "MapsenseADK",
-        userId,
-        sessionId,
-      });
+      const svc = globalSessionService as any;
+      const [layerRes] = await Promise.all([
+        supabase
+          .from("session_layers")
+          .delete()
+          .in("user_id", userIds)
+          .eq("session_id", sessionId),
+        supabase
+          .from("query_results")
+          .delete()
+          .in("user_id", userIds)
+          .eq("session_id", sessionId),
+        svc.deleteSession({
+          appName: "MapsenseADK",
+          userId,
+          sessionId,
+          skipLayers: true,
+        }),
+      ]);
+      if (layerRes?.error) {
+        console.error("Failed to delete session layers:", layerRes.error);
+      }
       return NextResponse.json({ success: true, message: "Session deleted" });
     }
   } catch (error: any) {

@@ -25,6 +25,13 @@ export function isInternalOrEmptyMessage(role: string, rawContent: string): bool
   if (!rawContent || !rawContent.trim()) return true;
   if (role === "assistant" && rawContent.includes("📍 **Map SQL Query**")) return true;
   if (role === "user") {
+    const trimmed = rawContent.trim();
+    if (
+      trimmed.startsWith("SYSTEM ERROR: The previous action failed") ||
+      trimmed.startsWith("The previous model response was empty (no text and no tool calls).")
+    ) {
+      return true;
+    }
     const cleaned = cleanMessageContent(rawContent);
     if (!cleaned) return true;
   }

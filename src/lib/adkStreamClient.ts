@@ -73,6 +73,30 @@ async function subscribeWithTimeout(
   return channel;
 }
 
+export interface AdkStreamError extends Error {
+  httpStatus?: number;
+  traceSavedOnServer?: boolean;
+  invocationId?: string;
+  clientRequestId?: string;
+}
+
+function makeStreamError(
+  message: string,
+  meta: {
+    httpStatus?: number;
+    traceSavedOnServer?: boolean;
+    invocationId?: string;
+    clientRequestId?: string;
+  } = {},
+): AdkStreamError {
+  const err = new Error(message) as AdkStreamError;
+  if (meta.httpStatus !== undefined) err.httpStatus = meta.httpStatus;
+  if (meta.traceSavedOnServer !== undefined) err.traceSavedOnServer = meta.traceSavedOnServer;
+  if (meta.invocationId) err.invocationId = meta.invocationId;
+  if (meta.clientRequestId) err.clientRequestId = meta.clientRequestId;
+  return err;
+}
+
 /**
  * Streams a chat turn from `/api/adk-chat`, merging live Supabase Realtime
  * broadcasts with the HTTP NDJSON response stream, and resolves with `result.data`.
@@ -90,7 +114,12 @@ export async function streamAdkChat(options: StreamAdkChatOptions): Promise<any>
   const requestId = createRequestId();
   const seenSeqs = new Set<number>();
   let finalData: any = null;
-  let streamError: string | null = null;
+  let streamErrorMeta: {
+    message: string;
+    traceSaved?: boolean;
+    invocationId?: string;
+    clientRequestId?: string;
+  } | null = null;
   let closed = false;
 
   const handleEvent = (event: AdkStreamEvent) => {
@@ -109,7 +138,13 @@ export async function streamAdkChat(options: StreamAdkChatOptions): Promise<any>
     } else if (event.type === "result") {
       finalData = event.data;
     } else if (event.type === "error") {
-      streamError = event.message || "Internal Server Error";
+      const anyEvt = event as any;
+      streamErrorMeta = {
+        message: event.message || "Internal Server Error",
+        traceSaved: Boolean(anyEvt.traceSaved),
+        invocationId: anyEvt.invocationId,
+        clientRequestId: anyEvt.clientRequestId || requestId,
+      };
     }
   };
 
@@ -158,10 +193,20 @@ export async function streamAdkChat(options: StreamAdkChatOptions): Promise<any>
         }
       }
       onHttpErrorToast?.(apiError);
-      throw new Error(apiError);
+      throw makeStreamError(apiError, {
+        httpStatus: response.status,
+        traceSavedOnServer: false,
+        clientRequestId: requestId,
+      });
     }
 
-    if (!response.body) throw new Error("No response body");
+    if (!response.body) {
+      throw makeStreamError("No response body", {
+        httpStatus: response.status,
+        traceSavedOnServer: false,
+        clientRequestId: requestId,
+      });
+    }
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -176,7 +221,7 @@ export async function streamAdkChat(options: StreamAdkChatOptions): Promise<any>
         } catch (e) {
           console.error("Failed to parse stream event:", line, e);
         }
-        if (streamError) break;
+        if (streamErrorMeta) break;
       }
     };
 
@@ -195,18 +240,39 @@ export async function streamAdkChat(options: StreamAdkChatOptions): Promise<any>
       buffer = lines.pop() || "";
       processLines(lines);
 
-      if (streamError) break;
+      if (streamErrorMeta) break;
     }
 
-    if (streamError) {
-      throw new Error(streamError);
+    if (streamErrorMeta) {
+      const meta = streamErrorMeta as {
+        message: string;
+        traceSaved?: boolean;
+        invocationId?: string;
+        clientRequestId?: string;
+      };
+      throw makeStreamError(meta.message, {
+        traceSavedOnServer: meta.traceSaved,
+        invocationId: meta.invocationId,
+        clientRequestId: meta.clientRequestId || requestId,
+      });
     }
 
     if (!finalData) {
-      throw new Error("Did not receive final result from server.");
+      throw makeStreamError("Did not receive final result from server.", {
+        traceSavedOnServer: false,
+        clientRequestId: requestId,
+      });
     }
 
-    return finalData;
+    return {
+      ...finalData,
+      clientRequestId: finalData.clientRequestId || requestId,
+    };
+  } catch (err: any) {
+    if (err && typeof err === "object" && !err.clientRequestId) {
+      err.clientRequestId = requestId;
+    }
+    throw err;
   } finally {
     closed = true;
     if (supabase && realtimeChannel) {

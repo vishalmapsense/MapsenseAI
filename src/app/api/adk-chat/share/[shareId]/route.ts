@@ -2,8 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { globalSessionService } from "../../route";
 import { createClient } from "@/utils/supabase/server";
 import { cookies } from "next/headers";
-import { cleanMessageContent, isInternalOrEmptyMessage } from "@/utils/messageCleaner";
 import { enrichQueryResultWithSpatial } from "@/utils/spatialQueryHelper";
+import { reconstructSessionHistory } from "@/lib/agentTraceUtils";
 import type { QueryResultData } from "@/types/mcp.types";
 
 export async function GET(
@@ -30,46 +30,48 @@ export async function GET(
       return NextResponse.json({ error: "This chat is no longer public" }, { status: 403 });
     }
 
-    const session = await globalSessionService.getSession({
-      appName: "MapsenseADK",
-      userId: shareRecord.user_id,
-      sessionId: shareRecord.session_id,
-    });
+    const svc = globalSessionService as any;
+    const [loaded, layerQueryRes, queryResultQueryRes] = await Promise.all([
+      typeof svc.getSessionWithRawEvents === "function"
+        ? svc.getSessionWithRawEvents({
+            appName: "MapsenseADK",
+            userId: shareRecord.user_id,
+            sessionId: shareRecord.session_id,
+          })
+        : globalSessionService
+            .getSession({
+              appName: "MapsenseADK",
+              userId: shareRecord.user_id,
+              sessionId: shareRecord.session_id,
+            })
+            .then((session) =>
+              session ? { session, rawEvents: session.events || [] } : undefined,
+            ),
+      supabase
+        .from("session_layers")
+        .select("geojson, layer_index")
+        .eq("user_id", shareRecord.user_id)
+        .eq("session_id", shareRecord.session_id)
+        .order("layer_index", { ascending: true }),
+      supabase
+        .from("query_results")
+        .select("*")
+        .eq("session_id", shareRecord.session_id)
+        .order("timestamp", { ascending: false }),
+    ]);
 
-    if (!session) {
+    if (!loaded?.session) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
 
-    const messages: any[] = [];
-    if (session.events && Array.isArray(session.events)) {
-      for (const event of session.events) {
-        if (event.content && event.content.parts) {
-          let text = "";
-          for (const part of event.content.parts) {
-            if (part.text) text += part.text;
-          }
-          if (text) {
-            const role = event.author === "user" ? "user" : "assistant";
-            const cleaned = cleanMessageContent(text);
-            if (cleaned && !isInternalOrEmptyMessage(role, text)) {
-              messages.push({
-                id: event.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-                role,
-                content: cleaned,
-              });
-            }
-          }
-        }
-      }
-    }
+    const session = loaded.session;
+    const { messages, traces, mapActions, failureTraces } = reconstructSessionHistory(
+      loaded.rawEvents,
+    );
 
-    // Fetch layers for the shared session (resolving storage files if needed)
-    const { data: layerRecords } = await supabase
-      .from("session_layers")
-      .select("geojson, layer_index")
-      .eq("user_id", shareRecord.user_id)
-      .eq("session_id", shareRecord.session_id)
-      .order("layer_index", { ascending: true });
+    const layerRecords = layerQueryRes.data;
+    const queryResultRecords = queryResultQueryRes.data;
+    const queryResultError = queryResultQueryRes.error;
 
     const layers = await Promise.all(
       (layerRecords || []).map(async (l: any) => {
@@ -104,14 +106,7 @@ export async function GET(
       })
     );
 
-    // Fetch query results for the shared session
-    console.log("[Share API] Fetching query results for session_id:", shareRecord.session_id);
-    const { data: queryResultRecords, error: queryResultError } = await supabase
-      .from("query_results")
-      .select("*")
-      .eq("session_id", shareRecord.session_id)
-      .order("timestamp", { ascending: false });
-
+    // Query results already fetched in parallel above
     console.log("[Share API] Query Results fetched:", queryResultRecords?.length, "error:", queryResultError);
 
     let finalQueryResults = queryResultRecords;
@@ -146,6 +141,9 @@ export async function GET(
       success: true,
       title: shareRecord.title || session.state?.title || "Shared Chat",
       messages,
+      traces,
+      mapActions,
+      failureTraces,
       layers,
       queryResults,
       updatedAt: session.lastUpdateTime || Date.now()

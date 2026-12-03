@@ -22,14 +22,14 @@ export const Sidebar = () => {
 
   // Prevent hydration mismatch on initial render with persistent state
   const [mounted, setMounted] = useState(false);
+  const userId = user?.id;
   useEffect(() => {
-    console.log("DEBUG: Supabase User object:", user);
     setMounted(true);
-    fetchSessions();
-    if (user) {
+    if (userId) {
+      fetchSessions();
       fetchMySharedSessions();
     }
-  }, [fetchSessions, fetchMySharedSessions, user]);
+  }, [fetchSessions, fetchMySharedSessions, userId]);
 
   if (!mounted) return null;
 
