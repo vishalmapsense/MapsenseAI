@@ -318,6 +318,7 @@ export const executeClientCommands = async (
             const isCsv = lowerUrl.endsWith(".csv");
 
             let normalized: any = null;
+            let handledNonSpatialTable = false;
 
             if (isParquet || isCsv) {
               console.log(`🦆 [MapExecutor] Loading ${isParquet ? "Parquet" : "CSV"} file via DuckDB: ${url}`);
@@ -325,6 +326,7 @@ export const executeClientCommands = async (
               const { convertQueryResultToFeatures } = await import("@/utils/spatialQueryHelper");
 
               const isLocal =
+                url.startsWith("local-file://") ||
                 url.startsWith("/") ||
                 url.startsWith("file://") ||
                 /^[a-zA-Z]:[\\/]/.test(url) ||
@@ -333,7 +335,9 @@ export const executeClientCommands = async (
 
               let tableName: string;
               if (isLocal) {
-                const cleanPath = url.replace(/^file:\/\//, "");
+                const cleanPath = url.startsWith("file://")
+                  ? url.replace(/^file:\/\//, "")
+                  : url;
                 tableName = await clientDuckDB.registerLocalFile(cleanPath);
               } else {
                 tableName = await clientDuckDB.registerRemoteUrl(url);
@@ -379,9 +383,13 @@ export const executeClientCommands = async (
                   },
                 };
               } else {
-                throw new Error(
-                  `Loaded table "${tableName}" from ${isParquet ? "Parquet" : "CSV"} file, but no spatial coordinates (lat/lng), geometry, bbox, or quadkey columns were found to map.`
-                );
+                handledNonSpatialTable = true;
+                results.push({
+                  success: true,
+                  code: "SUCCESS",
+                  message: `Loaded table "${tableName}" (${queryResult.rowCount} rows) into DuckDB-Wasm. No spatial columns (lat/lng or geometry) were found to render on the map.`,
+                  data: queryResult,
+                });
               }
             } else {
               normalized = await fetchAndNormalizeSpatialUrl(url, label);
@@ -413,7 +421,7 @@ export const executeClientCommands = async (
                 code: "SUCCESS",
                 message: `Loaded ${normalized.features?.length || 1} spatial features from ${isParquet ? "Parquet" : isCsv ? "CSV" : "URL"}.`,
               });
-            } else {
+            } else if (!handledNonSpatialTable) {
               throw new Error(
                 "Could not fetch or parse spatial data from URL.",
               );
@@ -739,34 +747,76 @@ export const executeClientCommands = async (
           const store = useMapStore.getState();
           const currentMapFeatures = store.mapFeatures;
 
+          const { clientDuckDB } =
+            await import("@/services/duckdb/clientDuckDB");
+          const { useDataReferenceStore } =
+            await import("@/stores/useDataReferenceStore");
+
+          const attachedLocalPaths: string[] = [];
+          if (
+            cmd.payload?.attachedFiles &&
+            Array.isArray(cmd.payload.attachedFiles)
+          ) {
+            attachedLocalPaths.push(
+              ...cmd.payload.attachedFiles.filter(
+                (p: unknown): p is string => typeof p === "string" && p.trim().length > 0,
+              ),
+            );
+            useDataReferenceStore
+              .getState()
+              .syncFromAttachedFiles(attachedLocalPaths);
+          }
+          if (
+            cmd.payload?.targetPath &&
+            typeof cmd.payload.targetPath === "string"
+          ) {
+            attachedLocalPaths.push(cmd.payload.targetPath);
+            useDataReferenceStore
+              .getState()
+              .syncFromAttachedFiles([cmd.payload.targetPath]);
+          }
+
+          // Determine fallback local table name if user attached a file
+          let primaryAttachedTable: string | null = null;
+          if (attachedLocalPaths.length > 0) {
+            const firstPath = attachedLocalPaths[0];
+            const firstBase = firstPath.split(/[\\/]/).pop() || firstPath;
+            primaryAttachedTable = sanitizeTableName(firstBase);
+          }
+
           // If queryText is still missing or not a string, synthesize an intelligent fallback query
           if (!queryText || typeof queryText !== "string" || queryText.trim().length === 0) {
             console.warn("⚠️ [MapExecutor] queryText was omitted in RUN_CLIENT_DUCKDB_QUERY command payload:", cmd.payload);
-            const targetIndex =
-              typeof cmd.payload?.layerIndex === "number"
-                ? cmd.payload.layerIndex
-                : (store.selectedLayerIndex ?? 0);
-            const activeLayer = currentMapFeatures[targetIndex] || currentMapFeatures[0];
-
-            if (activeLayer) {
-              const layerName = extractLayerName(activeLayer) || activeLayer?.properties?.name || `layer_${targetIndex + 1}`;
-              const tableName = sanitizeTableName(layerName);
-              const sampleProps = activeLayer?.features?.[0]?.properties || activeLayer?.properties || {};
-
-              // Find metric or population column if available
-              const metricCol = Object.keys(sampleProps).find((k) =>
-                !k.startsWith("_") && /^(pop|population|total_pop|totpop|tract|count|density|value|rating|score)/i.test(k)
-              ) || Object.keys(sampleProps).find((k) => !k.startsWith("_") && typeof sampleProps[k] === "number");
-
-              if (metricCol) {
-                queryText = `SELECT * EXCLUDE (geometry), geometry AS geometry FROM "${tableName}" ORDER BY "${metricCol}" DESC LIMIT 20;`;
-              } else {
-                queryText = `SELECT * EXCLUDE (geometry), geometry AS geometry FROM "${tableName}" LIMIT 50;`;
-              }
-              console.log(`🦆 [MapExecutor] Auto-synthesized fallback query for layer "${tableName}":`, queryText);
+            if (primaryAttachedTable) {
+              queryText = `SELECT * FROM "${primaryAttachedTable}" LIMIT 100;`;
+              console.log(`🦆 [MapExecutor] Auto-synthesized fallback query for attached local table "${primaryAttachedTable}":`, queryText);
             } else {
-              queryText = "SELECT * FROM map_features LIMIT 50;";
-              console.log(`🦆 [MapExecutor] Auto-synthesized default query for map_features:`, queryText);
+              const targetIndex =
+                typeof cmd.payload?.layerIndex === "number"
+                  ? cmd.payload.layerIndex
+                  : (store.selectedLayerIndex ?? 0);
+              const activeLayer = currentMapFeatures[targetIndex] || currentMapFeatures[0];
+
+              if (activeLayer) {
+                const layerName = extractLayerName(activeLayer) || activeLayer?.properties?.name || `layer_${targetIndex + 1}`;
+                const tableName = sanitizeTableName(layerName);
+                const sampleProps = activeLayer?.features?.[0]?.properties || activeLayer?.properties || {};
+
+                // Find metric or population column if available
+                const metricCol = Object.keys(sampleProps).find((k) =>
+                  !k.startsWith("_") && /^(pop|population|total_pop|totpop|tract|count|density|value|rating|score)/i.test(k)
+                ) || Object.keys(sampleProps).find((k) => !k.startsWith("_") && typeof sampleProps[k] === "number");
+
+                if (metricCol) {
+                  queryText = `SELECT * EXCLUDE (geometry), geometry AS geometry FROM "${tableName}" ORDER BY "${metricCol}" DESC LIMIT 20;`;
+                } else {
+                  queryText = `SELECT * EXCLUDE (geometry), geometry AS geometry FROM "${tableName}" LIMIT 50;`;
+                }
+                console.log(`🦆 [MapExecutor] Auto-synthesized fallback query for layer "${tableName}":`, queryText);
+              } else {
+                queryText = "SELECT * FROM map_features LIMIT 50;";
+                console.log(`🦆 [MapExecutor] Auto-synthesized default query for map_features:`, queryText);
+              }
             }
           }
 
@@ -775,37 +825,28 @@ export const executeClientCommands = async (
             queryText = queryText.replace(/\bST_AsGeoJSON\s*\(\s*geometry\s*\)/gi, "geometry");
           }
 
-          const { clientDuckDB } =
-            await import("@/services/duckdb/clientDuckDB");
-          const { useDataReferenceStore } =
-            await import("@/stores/useDataReferenceStore");
-
-          if (
-            cmd.payload?.attachedFiles &&
-            Array.isArray(cmd.payload.attachedFiles)
-          ) {
-            useDataReferenceStore
-              .getState()
-              .syncFromAttachedFiles(cmd.payload.attachedFiles);
-          }
-          if (
-            cmd.payload?.targetPath &&
-            typeof cmd.payload.targetPath === "string"
-          ) {
-            useDataReferenceStore
-              .getState()
-              .syncFromAttachedFiles([cmd.payload.targetPath]);
-          }
-
           await clientDuckDB.syncMapLayers(currentMapFeatures);
 
           let queryResult: any;
           try {
             queryResult = await clientDuckDB.runQuery(queryText);
           } catch (qErr: any) {
-            console.warn(`[MapExecutor] runQuery failed on "${queryText}", attempting safe fallback:`, qErr);
-            const safeFallback = "SELECT * FROM map_features LIMIT 50;";
-            queryResult = await clientDuckDB.runQuery(safeFallback);
+            console.warn(`[MapExecutor] runQuery failed on "${queryText}":`, qErr);
+            if (primaryAttachedTable) {
+              try {
+                queryResult = await clientDuckDB.runQuery(
+                  `SELECT * FROM "${primaryAttachedTable}" LIMIT 100;`,
+                );
+              } catch {
+                throw qErr;
+              }
+            } else if (currentMapFeatures.length > 0) {
+              queryResult = await clientDuckDB.runQuery(
+                "SELECT * FROM map_features LIMIT 50;",
+              );
+            } else {
+              throw qErr;
+            }
           }
 
           // Add to chat store so QueryResultsPanel opens with this table
@@ -844,6 +885,7 @@ export const executeClientCommands = async (
                     ...useMapStore.getState().mapFeatures,
                     featureCol,
                   ]);
+                useMapStore.getState().triggerZoomToFit();
                 console.log(
                   `🦆 [MapExecutor] Applied ${newFeatures.length} filtered features directly to map as new layer.`,
                 );

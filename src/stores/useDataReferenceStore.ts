@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { DataReference, DataReferenceType } from "@/types/dataReference.types";
+import { useLocalFileStore } from "@/stores/useLocalFileStore";
 
 export function sanitizeTableName(name: string): string {
   const base = name.split("/").pop() || name;
@@ -169,11 +170,16 @@ export const useDataReferenceStore = create<DataReferenceState>((set, get) => ({
     filePaths.forEach((path) => {
       const trimmed = path.trim();
       if (!trimmed) return;
+      const localFile =
+        typeof window !== "undefined"
+          ? useLocalFileStore.getState().getFile(trimmed)
+          : null;
       get().addReference({
-        name: trimmed.split("/").pop() || "local_file",
+        name: localFile?.name || trimmed.split("/").pop() || "local_file",
         path: trimmed,
         type: "local_file",
-        format: detectFormat(trimmed),
+        format: detectFormat(localFile?.name || trimmed),
+        sizeBytes: localFile?.size,
       });
     });
   },

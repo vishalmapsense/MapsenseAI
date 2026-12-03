@@ -595,6 +595,32 @@ export async function fetchAndNormalizeSpatialUrl(
     return null;
   }
 
+  // 1.4 Handle Browser Local File References (local-file://<filename> picked via <input type="file">)
+  if (targetUrl.startsWith("local-file://")) {
+    if (typeof window === "undefined") {
+      console.warn(`[SpatialNormalizer] Browser local file reference '${targetUrl}' cannot be read on the server.`);
+      return null;
+    }
+
+    const { useLocalFileStore } = await import("@/stores/useLocalFileStore");
+    const browserFile = useLocalFileStore.getState().getFile(targetUrl);
+    if (!browserFile) {
+      throw new Error(
+        `Local file "${targetUrl.replace(/^local-file:\/\//, "")}" was not found in the current browser session. Please re-attach it via + -> Add Local File.`,
+      );
+    }
+
+    const text = await browserFile.text();
+    const effectiveLabel = label && label !== "Spatial Layer" ? label : browserFile.name;
+    const normalized = normalizeToGeoJSON(text, effectiveLabel);
+    if (!normalized) {
+      throw new Error(
+        `Could not parse "${browserFile.name}" as spatial GeoJSON/JSON. For tabular files (CSV/Parquet) or complex formats, query via DuckDB first.`,
+      );
+    }
+    return normalized;
+  }
+
   // 1.5 Handle Local File Paths (e.g. /Users/..., file://..., C:\..., relative paths)
   const isLocalFilePath =
     targetUrl.startsWith("file://") ||

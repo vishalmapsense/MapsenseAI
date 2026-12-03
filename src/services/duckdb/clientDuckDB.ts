@@ -66,6 +66,21 @@ export class ClientDuckDBService {
   private syncedFeaturesHash: string = "";
   private loadedTables: Set<string> = new Set(["map_features", "layers"]);
   private registeredFileNames: Set<string> = new Set();
+  private virtualFileMap: Map<string, string> = new Map();
+
+  /**
+   * Clears cached DuckDB table/virtual-file mappings for a local file reference
+   * so re-attaching a file with the same name reloads fresh bytes from the browser File object.
+   */
+  public invalidateLocalFile(filePath: string): void {
+    const rawName = filePath.split(/[\\/]/).pop() || filePath;
+    const tableName = sanitizeTableName(rawName);
+    this.loadedTables.delete(tableName);
+    this.loadedTables.delete(rawName);
+    this.virtualFileMap.delete(filePath);
+    this.virtualFileMap.delete(rawName);
+    this.virtualFileMap.delete(tableName);
+  }
 
   private spatialLoaded: boolean = false;
   private spatialLoadingPromise: Promise<boolean> | null = null;
@@ -390,7 +405,7 @@ export class ClientDuckDBService {
       // spatial load is best-effort
     }
 
-    const rawName = filePath.split("/").pop() || "data_file";
+    const rawName = filePath.split(/[\\/]/).pop() || "data_file";
     const tableName = customTableName || sanitizeTableName(rawName);
 
     if (this.loadedTables.has(tableName)) {
@@ -401,17 +416,33 @@ export class ClientDuckDBService {
     console.log(`🦆 [ClientDuckDB] Loading local file into DuckDB: ${filePath} → "${tableName}"`);
 
     try {
-      const res = await fetch(`/api/file-proxy?path=${encodeURIComponent(filePath)}`);
-      if (!res.ok) {
-        throw new Error(`Failed to stream local file (${res.status}): ${res.statusText}`);
+      const { useLocalFileStore, isBrowserLocalFileRef } = await import("@/stores/useLocalFileStore");
+      const browserFile = useLocalFileStore.getState().getFile(filePath);
+
+      let arrayBuffer: ArrayBuffer;
+      if (browserFile) {
+        console.log(`🦆 [ClientDuckDB] Reading browser local File directly (${browserFile.size} bytes): ${browserFile.name}`);
+        arrayBuffer = await browserFile.arrayBuffer();
+      } else if (isBrowserLocalFileRef(filePath)) {
+        throw new Error(
+          `Local file "${rawName}" is not available in this browser session. Please re-attach it using + -> Add Local File.`,
+        );
+      } else {
+        const res = await fetch(`/api/file-proxy?path=${encodeURIComponent(filePath)}`);
+        if (!res.ok) {
+          throw new Error(`Failed to stream local file (${res.status}): ${res.statusText}`);
+        }
+        arrayBuffer = await res.arrayBuffer();
       }
 
-      const arrayBuffer = await res.arrayBuffer();
       const ext = rawName.split(".").pop()?.toLowerCase() || "data";
       const virtualFileName = `${tableName}_${Date.now()}.${ext}`;
 
       await this.db.registerFileBuffer(virtualFileName, new Uint8Array(arrayBuffer));
       this.registeredFileNames.add(virtualFileName);
+      this.virtualFileMap.set(filePath, virtualFileName);
+      this.virtualFileMap.set(rawName, virtualFileName);
+      this.virtualFileMap.set(tableName, virtualFileName);
 
       if (ext === "parquet") {
         await this.conn.query(`CREATE OR REPLACE TABLE "${tableName}" AS SELECT * FROM read_parquet('${virtualFileName}');`);
@@ -543,34 +574,121 @@ export class ClientDuckDBService {
       // ignore
     }
 
-    const tableRegex = /(?:FROM|JOIN)\s+(?:["']([a-zA-Z0-9_\-.]+)["']|([a-zA-Z0-9_\-]+))/gi;
-    let match;
-    const tableNamesToEnsure = new Set<string>();
+    const { useLocalFileStore, isBrowserLocalFileRef } = await import("@/stores/useLocalFileStore");
+    let resolvedQuery = queryText;
 
-    while ((match = tableRegex.exec(queryText)) !== null) {
-      const name = match[1] || match[2];
-      if (name && !name.startsWith("(")) {
-        tableNamesToEnsure.add(name);
+    // 1. Resolve file-reader table functions referencing local-file:// or attached filenames
+    const fileFuncRegex =
+      /\b(read_parquet|read_csv_auto|read_csv|read_json_auto|read_json|st_read)\s*\(\s*(['"])([^'"]+)\2/gi;
+    const funcMatches = Array.from(resolvedQuery.matchAll(fileFuncRegex));
+    const availableRefs = useDataReferenceStore.getState().references;
+
+    for (const fm of funcMatches) {
+      const fullPrefix = fm[0];
+      const fnName = fm[1];
+      const quoteChar = fm[2];
+      const fileArg = fm[3];
+      const baseArg = fileArg.split(/[\\/]/).pop() || fileArg;
+      const sanitizedArg = sanitizeTableName(baseArg);
+
+      let localPath: string | null = null;
+      if (isBrowserLocalFileRef(fileArg)) {
+        localPath = fileArg;
+      } else {
+        const directFile = useLocalFileStore.getState().getFile(fileArg);
+        if (directFile) {
+          localPath = `local-file://${directFile.name}`;
+        } else {
+          const refMatch = availableRefs.find(
+            (r) =>
+              r.type === "local_file" &&
+              (r.path === fileArg ||
+                r.name.toLowerCase() === baseArg.toLowerCase() ||
+                r.tableName.toLowerCase() === sanitizedArg.toLowerCase()),
+          );
+          if (refMatch?.path) {
+            localPath = refMatch.path;
+          } else if (fileArg.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(fileArg)) {
+            localPath = fileArg;
+          }
+        }
+      }
+
+      if (localPath) {
+        try {
+          const tableName = await this.registerLocalFile(localPath);
+          const virtualFileName =
+            this.virtualFileMap.get(localPath) ||
+            this.virtualFileMap.get(baseArg) ||
+            this.virtualFileMap.get(tableName);
+
+          if (virtualFileName) {
+            resolvedQuery = resolvedQuery.replace(
+              fullPrefix,
+              `${fnName}(${quoteChar}${virtualFileName}${quoteChar}`,
+            );
+          }
+        } catch (e) {
+          console.warn(`Could not auto-register file argument "${fileArg}":`, e);
+        }
       }
     }
 
-    const availableRefs = useDataReferenceStore.getState().references;
+    // 2. Resolve FROM/JOIN table references (including quoted filenames or local-file:// refs)
+    const tableRegex = /(FROM|JOIN)\s+(?:(["'])([^"']+)\2|([a-zA-Z0-9_\-]+))/gi;
+    const matches = Array.from(resolvedQuery.matchAll(tableRegex));
+    const localEntries = Object.values(useLocalFileStore.getState().entries);
+    const updatedRefs = useDataReferenceStore.getState().references;
 
-    for (const rawName of tableNamesToEnsure) {
-      const sanitized = sanitizeTableName(rawName);
+    const SKIP_TOKENS = new Set([
+      "read_parquet",
+      "read_csv",
+      "read_csv_auto",
+      "read_json",
+      "read_json_auto",
+      "st_read",
+      "unnest",
+      "select",
+    ]);
 
-      // If already loaded in DuckDB, skip
+    for (const m of matches) {
+      const fullMatch = m[0];
+      const keyword = m[1];
+      const rawName = (m[3] || m[4] || "").trim();
+      if (!rawName || rawName.startsWith("(") || SKIP_TOKENS.has(rawName.toLowerCase())) {
+        continue;
+      }
+
+      const baseRaw = rawName.split(/[\\/]/).pop() || rawName;
+      const sanitized = sanitizeTableName(baseRaw);
+
+      const rewriteIfPathOrFilename = (targetTable: string) => {
+        if (
+          rawName !== targetTable &&
+          (isBrowserLocalFileRef(rawName) || rawName.includes(".") || rawName.includes("/") || rawName.includes("\\"))
+        ) {
+          resolvedQuery = resolvedQuery.replace(fullMatch, `${keyword} "${targetTable}"`);
+        }
+      };
+
+      // If already loaded in DuckDB, only rewrite filename/path references to the loaded table name
       if (this.loadedTables.has(rawName) || this.loadedTables.has(sanitized)) {
+        if (!this.loadedTables.has(rawName) && this.loadedTables.has(sanitized)) {
+          rewriteIfPathOrFilename(sanitized);
+        }
         continue;
       }
 
       // Find matching DataReference
-      let matchingRef = availableRefs.find(
+      let matchingRef = updatedRefs.find(
         (r) =>
           r.tableName.toLowerCase() === rawName.toLowerCase() ||
           r.tableName.toLowerCase() === sanitized.toLowerCase() ||
           r.name.toLowerCase() === rawName.toLowerCase() ||
-          (r.path && r.path.toLowerCase().includes(rawName.toLowerCase()))
+          r.name.toLowerCase() === baseRaw.toLowerCase() ||
+          (r.path &&
+            (r.path.toLowerCase() === rawName.toLowerCase() ||
+              r.path.toLowerCase().includes(baseRaw.toLowerCase()))),
       );
 
       if (!matchingRef) {
@@ -578,34 +696,52 @@ export class ClientDuckDBService {
         const chatFiles = useChatStore.getState().selectedFilesForChat;
         const matchingChatFile = chatFiles.find(
           (p: string) =>
-            p.toLowerCase().includes(rawName.toLowerCase()) ||
-            sanitizeTableName(p).toLowerCase() === sanitized.toLowerCase()
+            p.toLowerCase() === rawName.toLowerCase() ||
+            p.toLowerCase().includes(baseRaw.toLowerCase()) ||
+            sanitizeTableName(p.split(/[\\/]/).pop() || p).toLowerCase() === sanitized.toLowerCase(),
         );
+
         if (matchingChatFile) {
           matchingRef = useDataReferenceStore.getState().addReference({
-            name: rawName,
+            name: matchingChatFile.split(/[\\/]/).pop() || rawName,
             path: matchingChatFile,
             type: "local_file",
           });
         } else {
-          // Check map features for layer matching rawName or sanitized
-          try {
-            const { useMapStore } = await import("@/stores/useMapStore");
-            const mapFeatures = useMapStore.getState().mapFeatures;
-            const found = mapFeatures.some((l, idx) => {
-              const t = extractLayerTitle(l, idx);
-              return (
-                t.toLowerCase() === rawName.toLowerCase() ||
-                sanitizeTableName(t).toLowerCase() === sanitized.toLowerCase() ||
-                `layer_${idx + 1}` === rawName.toLowerCase()
-              );
+          // Check in-browser local file registry
+          const matchingLocal = localEntries.find(
+            (e) =>
+              e.refPath.toLowerCase() === rawName.toLowerCase() ||
+              e.name.toLowerCase() === baseRaw.toLowerCase() ||
+              sanitizeTableName(e.name).toLowerCase() === sanitized.toLowerCase(),
+          );
+          if (matchingLocal) {
+            matchingRef = useDataReferenceStore.getState().addReference({
+              name: matchingLocal.name,
+              path: matchingLocal.refPath,
+              type: "local_file",
+              sizeBytes: matchingLocal.size,
             });
-            if (found) {
-              console.log(`🦆 [ClientDuckDB] Auto-syncing mapFeatures for missing layer table "${rawName}"...`);
-              await this.syncMapLayers(mapFeatures);
+          } else {
+            // Check map features for layer matching rawName or sanitized
+            try {
+              const { useMapStore } = await import("@/stores/useMapStore");
+              const mapFeatures = useMapStore.getState().mapFeatures;
+              const found = mapFeatures.some((l, idx) => {
+                const t = extractLayerTitle(l, idx);
+                return (
+                  t.toLowerCase() === rawName.toLowerCase() ||
+                  sanitizeTableName(t).toLowerCase() === sanitized.toLowerCase() ||
+                  `layer_${idx + 1}` === rawName.toLowerCase()
+                );
+              });
+              if (found) {
+                console.log(`🦆 [ClientDuckDB] Auto-syncing mapFeatures for missing layer table "${rawName}"...`);
+                await this.syncMapLayers(mapFeatures);
+              }
+            } catch {
+              // ignore
             }
-          } catch {
-            // ignore
           }
         }
       }
@@ -614,13 +750,14 @@ export class ClientDuckDBService {
         console.log(`🦆 [ClientDuckDB] Auto-resolving missing table "${rawName}" via reference:`, matchingRef.name);
         try {
           await this.registerDataReference(matchingRef);
+          rewriteIfPathOrFilename(matchingRef.tableName);
         } catch (e) {
           console.warn(`Could not auto-register reference ${matchingRef.name}:`, e);
         }
       }
     }
 
-    return queryText;
+    return resolvedQuery;
   }
 
   /**
