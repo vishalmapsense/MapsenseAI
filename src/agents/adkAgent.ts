@@ -603,8 +603,10 @@ export function createADKAgent(
             const d0 = typeof args.d0 === "number" ? args.d0 : 0.5;
             const sector = (args.sector || "real_estate") as any;
             const requestedCategory = args.specificAmenities?.join(",") || sector;
-            const dataA = await fetchOrResolvePinCode(args.pinCodeA, d0, requestedCategory);
-            const dataB = await fetchOrResolvePinCode(args.pinCodeB, d0, requestedCategory);
+            const [dataA, dataB] = await Promise.all([
+              fetchOrResolvePinCode(args.pinCodeA, d0, requestedCategory),
+              fetchOrResolvePinCode(args.pinCodeB, d0, requestedCategory),
+            ]);
             const comparison = comparePinCodes(dataA, dataB, sector, d0);
 
             const sectorLabel = (SECTOR_PROFILES as any)[sector]?.name || sector;

@@ -901,15 +901,59 @@ export function getOsmAmenitiesForCategory(categoryOrSector?: string | string[])
   ];
 }
 
-const PLAYG_API_BASE =
-  process.env.PLAYG_API_BASE ||
-  process.env.NEXT_PUBLIC_PLAYG_API_BASE ||
-  "http://localhost:8000";
+function normalizeBearer(token?: string): string {
+  return (token || "")
+    .trim()
+    .replace(/^(['"])(.*)\1$/, "$2")
+    .replace(/^Bearer\s+/i, "")
+    .trim();
+}
 
-const PLAYG_TOKEN =
-  process.env.PLAYG_BEARER_TOKEN ||
-  process.env.BEARER_TOKEN ||
-  "";
+function getPlaygApiConfig(): { apiBase: string; token: string } {
+  const rawBase = (
+    process.env.PLAYG_API_BASE ||
+    process.env.NEXT_PUBLIC_PLAYG_API_BASE ||
+    ""
+  ).trim();
+  const isServer = typeof window === "undefined";
+  const isServerless =
+    isServer &&
+    Boolean(
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+        process.env.AWS_EXECUTION_ENV ||
+        process.env.VERCEL
+    );
+
+  let apiBase = rawBase || (isServerless ? "" : "http://localhost:8000");
+  if (isServerless && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(apiBase)) {
+    apiBase = "";
+  }
+  if (!isServer && window.location?.protocol === "https:" && apiBase.startsWith("http://")) {
+    apiBase = "";
+  }
+
+  const token = normalizeBearer(
+    process.env.PLAYG_BEARER_TOKEN || process.env.BEARER_TOKEN
+  );
+  return { apiBase: apiBase.replace(/\/+$/, ""), token };
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs: number
+): Promise<Response> {
+  if (init.signal) {
+    return fetch(url, init);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Utility to print formatted ASCII summary table of category values & sector scores
@@ -949,22 +993,30 @@ async function fetchZipBoundaryFromPlayg(cleanPin: string): Promise<{
   areaName?: string;
   city?: string;
 } | null> {
+  const { apiBase, token } = getPlaygApiConfig();
+  if (!apiBase) {
+    return null;
+  }
   console.log(`\n🗺️ [STEP 1: BOUNDARY ENGINE] Fetching zipcode boundary for PIN ${cleanPin}...`);
-  console.log(`   Calling API: ${PLAYG_API_BASE}/api/zip-boundary`);
+  console.log(`   Calling API: ${apiBase}/api/zip-boundary`);
   console.log(`   Payload:`, JSON.stringify({ key: "zipcode", value: cleanPin, requiredFields: "coordinates,zipcode,officeName,division,region,circle" }));
   try {
-    const res = await fetch(`${PLAYG_API_BASE}/api/zip-boundary`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${PLAYG_TOKEN}`,
+    const res = await fetchWithTimeout(
+      `${apiBase}/api/zip-boundary`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          key: "zipcode",
+          value: cleanPin,
+          requiredFields: "coordinates,zipcode,officeName,division,region,circle",
+        }),
       },
-      body: JSON.stringify({
-        key: "zipcode",
-        value: cleanPin,
-        requiredFields: "coordinates,zipcode,officeName,division,region,circle",
-      }),
-    });
+      4000
+    );
 
     if (res.ok) {
       const records = await res.json();
@@ -1084,6 +1136,11 @@ async function runOsmQueryForAmenities(
     "shop=supermarket",
   ];
 
+  const { apiBase, token } = getPlaygApiConfig();
+  if (!apiBase) {
+    return [];
+  }
+
   console.log(`\n🔍 [STEP 2: OSM QUERY RESOLUTION] Preparing OSM Amenities Retrieval for ${isPincode ? `PIN ${cleanPin}` : areaName}:`);
   console.log(`   Centroid: [Lat ${lat.toFixed(5)}, Lng ${lng.toFixed(5)}]`);
   console.log(`   Target Amenities Array (${targetAmenities.length}): [${targetAmenities.join(", ")}]`);
@@ -1091,9 +1148,13 @@ async function runOsmQueryForAmenities(
   try {
     let queries: any[] = [];
     try {
-      const qRes = await fetch(`${PLAYG_API_BASE}/api/queries`, {
-        headers: { Authorization: `Bearer ${PLAYG_TOKEN}` },
-      });
+      const qRes = await fetchWithTimeout(
+        `${apiBase}/api/queries`,
+        {
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        },
+        2500
+      );
       if (qRes.ok) {
         queries = await qRes.json();
       }
@@ -1151,23 +1212,27 @@ async function runOsmQueryForAmenities(
 
     // Single batch request with full array of amenities all at once!
     console.log(`\n📡 [STEP 3: OSM QUERY EXECUTION] Executing batch query with Amenities Array (all at once)...`);
-    console.log(`   Endpoint: ${PLAYG_API_BASE}/api/queries/${chosenQuery.id}/run`);
+    console.log(`   Endpoint: ${apiBase}/api/queries/${chosenQuery.id}/run`);
     console.log(`   Parameters:`, JSON.stringify(parameters));
     console.log(`   Amenities Array:`, JSON.stringify(targetAmenities));
 
     let rawFeatures: any[] = [];
     try {
-      const runRes = await fetch(`${PLAYG_API_BASE}/api/queries/${chosenQuery.id}/run`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${PLAYG_TOKEN}`,
+      const runRes = await fetchWithTimeout(
+        `${apiBase}/api/queries/${chosenQuery.id}/run`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            parameters,
+            amenities: targetAmenities,
+          }),
         },
-        body: JSON.stringify({
-          parameters,
-          amenities: targetAmenities,
-        }),
-      });
+        3500
+      );
 
       if (runRes.ok) {
         const osmData = await runRes.json();
@@ -1190,17 +1255,21 @@ async function runOsmQueryForAmenities(
         const isStrCoords = polyQuery.template?.includes("{strCoords}");
         const fallbackParams = isStrCoords ? { strCoords: polyStr } : { poly: polyStr };
         try {
-          const runRes = await fetch(`${PLAYG_API_BASE}/api/queries/${polyQuery.id}/run`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${PLAYG_TOKEN}`,
+          const runRes = await fetchWithTimeout(
+            `${apiBase}/api/queries/${polyQuery.id}/run`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+              },
+              body: JSON.stringify({
+                parameters: fallbackParams,
+                amenities: targetAmenities,
+              }),
             },
-            body: JSON.stringify({
-              parameters: fallbackParams,
-              amenities: targetAmenities,
-            }),
-          });
+            4500
+          );
           if (runRes.ok) {
             const osmData = await runRes.json();
             rawFeatures = osmData?.data?.features || osmData?.features || [];
@@ -1211,17 +1280,21 @@ async function runOsmQueryForAmenities(
         console.log(`   ⚠️ Pincode query yielded 0 features. Falling back to Nearby Search ("${nearbyQuery.name}") with amenities array...`);
         const radius = calculatePolygonBoundingRadius(boundaryGeometry, lat, lng);
         try {
-          const runRes = await fetch(`${PLAYG_API_BASE}/api/queries/${nearbyQuery.id}/run`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${PLAYG_TOKEN}`,
+          const runRes = await fetchWithTimeout(
+            `${apiBase}/api/queries/${nearbyQuery.id}/run`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+              },
+              body: JSON.stringify({
+                parameters: { radius, latitude: lat, longitude: lng },
+                amenities: targetAmenities,
+              }),
             },
-            body: JSON.stringify({
-              parameters: { radius, latitude: lat, longitude: lng },
-              amenities: targetAmenities,
-            }),
-          });
+            4500
+          );
           if (runRes.ok) {
             const osmData = await runRes.json();
             rawFeatures = osmData?.data?.features || osmData?.features || [];
@@ -1413,13 +1486,14 @@ export async function fetchOrResolvePinCode(
   }
 
   try {
-    // If Playg get_zip_data didn't yield lat/lng, geocode via Nominatim
+    // Run Nominatim fallback if Playg boundary didn't yield lat/lng
     if (!lat || !lng) {
-      const geoRes = await fetch(
+      const geoRes = await fetchWithTimeout(
         `https://nominatim.openstreetmap.org/search?postalcode=${cleanPin}&country=India&format=json&limit=1`,
         {
           headers: { "User-Agent": "MapsenseAI-LocusScore/1.0 (contact@mapsense.ai)" },
-        }
+        },
+        3000
       );
       const geoData = await geoRes.json();
       if (geoData && geoData.length > 0) {
@@ -1434,14 +1508,13 @@ export async function fetchOrResolvePinCode(
     }
 
     if (lat && lng) {
-      // Step 2 & 3: Run OSM queries via run_osm_query for target amenities (strictly inside polygon!)
+      // Step 2 & 3: Query Playg OSM endpoint and compact Overpass bbox in parallel (bounded to stay under hosting timeouts)
       const targetAmenities = getOsmAmenitiesForCategory(requestedCategory);
-      let pois = await runOsmQueryForAmenities(lat, lng, targetAmenities, cleanPin, areaName, boundaryGeometry);
-
-      // If run_osm_query returned empty (e.g. Overpass rate-limit or no hits), try external Overpass
-      if (pois.length === 0) {
-        pois = await fetchOverpassPOIs(lat, lng, cleanPin, areaName, boundaryGeometry, targetAmenities);
-      }
+      const [playgPois, overpassPois] = await Promise.all([
+        runOsmQueryForAmenities(lat, lng, targetAmenities, cleanPin, areaName, boundaryGeometry),
+        fetchOverpassPOIs(lat, lng, cleanPin, areaName, boundaryGeometry, targetAmenities),
+      ]);
+      const pois = playgPois.length > 0 ? playgPois : overpassPois;
 
       if (pois.length > 0) {
         // Step 4: Compute raw category decay sums & normalized scores
@@ -1539,28 +1612,22 @@ async function fetchOverpassPOIs(
   const radiusKm = 1.2;
   const dLat = radiusKm / 111;
   const dLng = radiusKm / (111 * Math.cos((lat * Math.PI) / 180));
-  const s = (lat - dLat).toFixed(4);
-  const w = (lng - dLng).toFixed(4);
-  const n = (lat + dLat).toFixed(4);
-  const e = (lng + dLng).toFixed(4);
+  let s = (lat - dLat).toFixed(4);
+  let w = (lng - dLng).toFixed(4);
+  let n = (lat + dLat).toFixed(4);
+  let e = (lng + dLng).toFixed(4);
 
-  // If exact boundary polygon is available, use OSM Overpass's native poly:"lat1 lon1 lat2 lon2 ..." filter!
-  let filterClause = `(${s},${w},${n},${e})`;
+  // Use a compact bounding box covering the boundary polygon (local turf.booleanPointInPolygon handles exact clipping fast)
   if (boundaryGeometry) {
-    let ring: number[][] | null = null;
-    if (boundaryGeometry.geometry.type === "Polygon") {
-      ring = boundaryGeometry.geometry.coordinates[0];
-    } else if (boundaryGeometry.geometry.type === "MultiPolygon") {
-      // Use the first polygon's outer ring for the bounding poly filter
-      ring = boundaryGeometry.geometry.coordinates[0][0];
-    }
-    
-    if (ring && ring.length >= 3) {
-      // Overpass poly filter syntax: latitude longitude pairs separated by whitespace
-      const polyStr = ring.map((pt) => `${pt[1].toFixed(5)} ${pt[0].toFixed(5)}`).join(" ");
-      filterClause = `(poly:"${polyStr}")`;
-    }
+    try {
+      const [minLng, minLat, maxLng, maxLat] = turf.bbox(boundaryGeometry);
+      s = minLat.toFixed(4);
+      w = minLng.toFixed(4);
+      n = maxLat.toFixed(4);
+      e = maxLng.toFixed(4);
+    } catch {}
   }
+  const filterClause = `(${s},${w},${n},${e})`;
 
   const nodesQuery = targetAmenities && targetAmenities.length > 0
     ? targetAmenities.map(t => {
@@ -1573,7 +1640,7 @@ async function fetchOverpassPOIs(
     node["highway"="bus_stop"]${filterClause};
     node["leisure"~"^(park|playground)$"]${filterClause};`;
 
-  const query = `[out:json][timeout:20];
+  const query = `[out:json][timeout:3];
   (
     ${nodesQuery}
   );
@@ -1584,14 +1651,18 @@ async function fetchOverpassPOIs(
   console.log(`   Overpass QL Query String:\n----------------------------------------\n${query}\n----------------------------------------`);
 
   try {
-    const res = await fetch("https://overpass-api.de/api/interpreter", {
-      method: "POST",
-      body: "data=" + encodeURIComponent(query),
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": "MapsenseAI-LocusScore/1.0",
+    const res = await fetchWithTimeout(
+      "https://overpass-api.de/api/interpreter",
+      {
+        method: "POST",
+        body: "data=" + encodeURIComponent(query),
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "User-Agent": "MapsenseAI-LocusScore/1.0",
+        },
       },
-    });
+      3500
+    );
 
     if (res.ok) {
       const data = await res.json();
