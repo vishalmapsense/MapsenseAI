@@ -9,7 +9,32 @@ import { cookies } from "next/headers";
  */
 
 const STORAGE_BUCKET = "session-layers";
-const STORAGE_THRESHOLD_BYTES = 3 * 1024 * 1024; // 3 MB: layers larger than this go to Storage
+const STORAGE_THRESHOLD_BYTES = 2 * 1024 * 1024; // 2 MB: layers larger than this go directly to Storage
+
+function getStoragePrefixes(user: { id: string; email?: string | null }): string[] {
+  return Array.from(
+    new Set(
+      [user.id, user.email].filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0
+      )
+    )
+  );
+}
+
+function isOwnedStoragePath(
+  storagePath: unknown,
+  user: { id: string; email?: string | null }
+): storagePath is string {
+  if (
+    typeof storagePath !== "string" ||
+    storagePath.length === 0 ||
+    storagePath.includes("..")
+  ) {
+    return false;
+  }
+  const prefixes = getStoragePrefixes(user);
+  return prefixes.some((prefix) => storagePath.startsWith(`${prefix}/`));
+}
 
 export async function GET(
   req: NextRequest,
@@ -50,6 +75,12 @@ export async function GET(
               const text = await fileData.text();
               return { ...layer, geojson: JSON.parse(text) };
             }
+            if (downloadError) {
+              console.warn(
+                `[Layers GET] Storage download error for layer ${layer.layer_index} (${layer.geojson._storage_path}):`,
+                downloadError.message
+              );
+            }
           } catch (storageErr) {
             console.warn(`[Layers GET] Failed to fetch layer ${layer.layer_index} from storage:`, storageErr);
           }
@@ -85,14 +116,7 @@ export async function POST(
       );
     }
 
-    const { layerIndex, layerName, geojson } = body || {};
-
-    if (layerIndex === undefined || !geojson) {
-      return NextResponse.json(
-        { error: "Missing layerIndex or geojson" },
-        { status: 400 }
-      );
-    }
+    const { action, layerIndex, layerName, geojson } = body || {};
 
     const cookieStore = await cookies();
     const supabase = createClient(cookieStore);
@@ -104,32 +128,150 @@ export async function POST(
 
     const userId = user.email || user.id;
 
-    // If payload is large (> 3 MB), store in Supabase Storage to bypass PostgREST / Postgres JSONB limits
-    const geojsonStr = typeof geojson === "string" ? geojson : JSON.stringify(geojson);
+    // Step 1 (Direct Client Upload): Issue a signed upload URL so large layers bypass SSR/Lambda body limits
+    if (action === "createUploadUrl") {
+      if (layerIndex === undefined || layerIndex === null || isNaN(Number(layerIndex))) {
+        return NextResponse.json(
+          { error: "Missing valid layerIndex" },
+          { status: 400 }
+        );
+      }
+
+      const prefixes = getStoragePrefixes(user);
+      let lastStorageError = "Unknown storage error";
+
+      for (const prefix of prefixes) {
+        const storagePath = `${prefix}/${sessionId}/layer_${layerIndex}_${Date.now()}.json`;
+        const { data: signedData, error: signedErr } = await supabase.storage
+          .from(STORAGE_BUCKET)
+          .createSignedUploadUrl(storagePath, { upsert: true });
+
+        if (!signedErr && signedData?.signedUrl) {
+          console.log(
+            `[Layers POST] 🔗 Issued signed Storage upload URL for layer ${layerIndex}: ${storagePath}`
+          );
+          return NextResponse.json({
+            success: true,
+            signedUrl: signedData.signedUrl,
+            token: signedData.token,
+            storagePath: signedData.path || storagePath,
+          });
+        }
+
+        lastStorageError = signedErr?.message || "Failed to create signed upload URL";
+        console.warn(
+          `[Layers POST] Signed upload URL attempt failed for prefix "${prefix}":`,
+          lastStorageError
+        );
+      }
+
+      return NextResponse.json(
+        {
+          error: `Supabase Storage upload failed (${STORAGE_BUCKET}): ${lastStorageError}`,
+          isStorageError: true,
+        },
+        { status: 422 }
+      );
+    }
+
+    if (layerIndex === undefined || !geojson) {
+      return NextResponse.json(
+        { error: "Missing layerIndex or geojson" },
+        { status: 400 }
+      );
+    }
+
     let layerDataToSave = geojson;
+    let previousStoragePathToDelete: string | null = null;
 
-    if (geojsonStr.length > STORAGE_THRESHOLD_BYTES) {
-      const storagePath = `${userId}/${sessionId}/layer_${layerIndex}.json`;
-      console.log(`[Layers POST] 📦 Storing layer ${layerIndex} (${(geojsonStr.length / 1048576).toFixed(1)} MB) in Supabase Storage: ${storagePath}`);
+    if (geojson?._is_storage && geojson?._storage_path) {
+      // Client already uploaded large GeoJSON directly to Supabase Storage; validate ownership
+      if (!isOwnedStoragePath(geojson._storage_path, user)) {
+        return NextResponse.json(
+          { error: "Invalid storage path for authenticated user" },
+          { status: 403 }
+        );
+      }
 
-      const { error: uploadError } = await supabase.storage
-        .from(STORAGE_BUCKET)
-        .upload(storagePath, geojsonStr, {
-          contentType: "application/json",
-          upsert: true,
-        });
+      layerDataToSave = {
+        _is_storage: true,
+        _storage_path: geojson._storage_path,
+        _size_bytes: geojson._size_bytes || 0,
+        type: "FeatureCollection",
+        features: [],
+      };
+    } else {
+      const geojsonStr =
+        typeof geojson === "string" ? geojson : JSON.stringify(geojson);
 
-      if (!uploadError) {
+      if (geojsonStr.length > STORAGE_THRESHOLD_BYTES) {
+        const prefixes = getStoragePrefixes(user);
+        let uploadedPath: string | null = null;
+        let lastUploadError = "Unknown storage error";
+
+        for (const prefix of prefixes) {
+          const storagePath = `${prefix}/${sessionId}/layer_${layerIndex}_${Date.now()}.json`;
+          console.log(
+            `[Layers POST] 📦 Storing layer ${layerIndex} (${(geojsonStr.length / 1048576).toFixed(1)} MB) in Supabase Storage: ${storagePath}`
+          );
+
+          const { error: uploadError } = await supabase.storage
+            .from(STORAGE_BUCKET)
+            .upload(storagePath, geojsonStr, {
+              contentType: "application/json",
+              upsert: true,
+            });
+
+          if (!uploadError) {
+            uploadedPath = storagePath;
+            break;
+          }
+
+          lastUploadError = uploadError.message;
+          console.warn(
+            `[Layers POST] Storage upload attempt failed for prefix "${prefix}":`,
+            lastUploadError
+          );
+        }
+
+        if (!uploadedPath) {
+          // Do NOT dump multi-megabyte JSON into Postgres JSONB (causes statement timeout)
+          return NextResponse.json(
+            {
+              error: `Supabase Storage upload failed (${STORAGE_BUCKET}): ${lastUploadError}`,
+              isStorageError: true,
+            },
+            { status: 422 }
+          );
+        }
+
         layerDataToSave = {
           _is_storage: true,
-          _storage_path: storagePath,
+          _storage_path: uploadedPath,
           _size_bytes: geojsonStr.length,
           type: "FeatureCollection",
           features: [],
         };
-      } else {
-        console.warn("[Layers POST] Storage upload warning (fallback to table insert):", uploadError.message);
       }
+    }
+
+    // Track superseded storage object so old files don't linger after layer updates
+    try {
+      const { data: existingRow } = await supabase
+        .from("session_layers")
+        .select("geojson")
+        .eq("user_id", userId)
+        .eq("session_id", sessionId)
+        .eq("layer_index", layerIndex)
+        .maybeSingle();
+
+      const oldPath = existingRow?.geojson?._storage_path;
+      const newPath = layerDataToSave?._storage_path;
+      if (oldPath && oldPath !== newPath) {
+        previousStoragePathToDelete = oldPath;
+      }
+    } catch {
+      // non-fatal
     }
 
     // Upsert lightweight record into session_layers table
@@ -147,6 +289,13 @@ export async function POST(
       );
 
     if (error) throw error;
+
+    if (previousStoragePathToDelete) {
+      supabase.storage
+        .from(STORAGE_BUCKET)
+        .remove([previousStoragePathToDelete])
+        .catch(() => {});
+    }
 
     return NextResponse.json({ success: true, message: "Layer saved successfully" });
   } catch (error: any) {

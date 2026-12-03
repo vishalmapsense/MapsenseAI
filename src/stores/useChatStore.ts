@@ -513,13 +513,20 @@ export const useChatStore = create<ChatState>((set, get) => {
 
           if (commandsToExecute.length > 0) {
             console.log("🛠️ [ChatStore] Executing clientToolCommands:", commandsToExecute);
-            const results = await executeClientCommands(commandsToExecute, get().activeSessionId);
-            executionMessages = results.map(r => r.success ? `✅ ${r.message}` : `❌ ${r.message}`);
-            for (const r of results) {
-              if (!r.success) {
-                console.error("❌ [ChatStore] Map command failed:", r.message);
-                toast.error("Map Action", { description: r.message });
+            try {
+              const results = await executeClientCommands(commandsToExecute, get().activeSessionId);
+              executionMessages = results.map(r => r.success ? `✅ ${r.message}` : `❌ ${r.message}`);
+              for (const r of results) {
+                if (!r.success) {
+                  console.error("❌ [ChatStore] Map command failed:", r.message);
+                  toast.error("Map Action", { description: r.message });
+                }
               }
+            } catch (execErr: any) {
+              const errMsg = execErr?.message || "Failed to execute map command";
+              console.error("❌ [ChatStore] executeClientCommands threw:", execErr);
+              toast.error("Map Action", { description: errMsg });
+              executionMessages = [`❌ ${errMsg}`];
             }
           }
         }
@@ -529,7 +536,14 @@ export const useChatStore = create<ChatState>((set, get) => {
       const streamedContent = get().messages.find(m => m.id === loadingMessage.id)?.content || "";
       let content = finalData.content?.text || streamedContent || "";
 
-      // If we have map commands but no text, generate a brief summary
+      // Surface agent errors in the chat bubble if AI returned no text
+      if (!content.trim() && Array.isArray(finalData.errors) && finalData.errors.length > 0) {
+        content = finalData.errors
+          .map((err: any) => `⚠️ **${err.agent || "AI"}**: ${err.message || "Error"}`)
+          .join("\n\n");
+      }
+
+      // If we have map commands but no text, append/use execution summary
       if (!content.trim() && executionMessages.length > 0) {
         content = executionMessages.join("\n");
       }
@@ -1362,10 +1376,18 @@ export const useChatStore = create<ChatState>((set, get) => {
       });
 
       // Execute client commands if any
+      let sqlExecutionMessages: string[] = [];
       if (finalData.clientToolCommands?.length > 0) {
-        const { executeClientCommands } = await import("@/lib/mapExecutor");
-        const cmds = finalData.clientToolCommands.filter((c: any) => c.type !== "REQUEST_PERMISSION");
-        if (cmds.length > 0) await executeClientCommands(cmds, get().activeSessionId);
+        try {
+          const { executeClientCommands } = await import("@/lib/mapExecutor");
+          const cmds = finalData.clientToolCommands.filter((c: any) => c.type !== "REQUEST_PERMISSION");
+          if (cmds.length > 0) {
+            const results = await executeClientCommands(cmds, get().activeSessionId);
+            sqlExecutionMessages = results.map(r => r.success ? `✅ ${r.message}` : `❌ ${r.message}`);
+          }
+        } catch (execErr: any) {
+          sqlExecutionMessages = [`❌ ${execErr?.message || "Failed to execute map command"}`];
+        }
       }
 
       // Push query results to panel
@@ -1374,7 +1396,16 @@ export const useChatStore = create<ChatState>((set, get) => {
       }
 
       const streamedContent = get().mapSqlChat.messages.find(m => m.id === loadingMessage.id)?.content || "";
-      const content = finalData.content?.text || streamedContent || "*(Task completed)*";
+      let content = finalData.content?.text || streamedContent || "";
+      if (!content.trim() && Array.isArray(finalData.errors) && finalData.errors.length > 0) {
+        content = finalData.errors.map((e: any) => `⚠️ **${e.agent || "AI"}**: ${e.message || "Error"}`).join("\n");
+      }
+      if (!content.trim() && sqlExecutionMessages.length > 0) {
+        content = sqlExecutionMessages.join("\n");
+      }
+      if (!content.trim()) {
+        content = "*(Task completed)*";
+      }
 
       const assistantMessage: ChatMessage = {
         id: loadingMessage.id,

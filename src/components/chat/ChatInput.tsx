@@ -4,6 +4,7 @@ import React, { useRef, useState, useCallback, useEffect } from "react";
 import { ArrowUp, Plus, Mic, ChevronUp, Check, X, Layers, FileCode, Settings } from "lucide-react";
 import { toast } from "sonner";
 import { Textarea } from "@/components/ui/textarea";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useChatStore } from "@/stores/useChatStore";
 import { useMapStore } from "@/stores/useMapStore";
 import { useLocalFileStore } from "@/stores/useLocalFileStore";
@@ -445,17 +446,24 @@ export const ChatInput = ({ isSplit = false }: { isSplit?: boolean }) => {
                     transition={{ duration: 0.15 }}
                     className="absolute bottom-full left-0 mb-2 w-44 bg-background border border-border shadow-xl rounded-xl p-1 z-50 flex flex-col gap-0.5"
                   >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        useMapStore.getState().setInteractionMode("SELECT_LAYER");
-                        setShowPlusMenu(false);
-                      }}
-                      className="flex items-center gap-2 w-full text-left px-3 py-2 text-xs rounded-lg hover:bg-muted/50 text-foreground transition-colors"
-                    >
-                      <Layers className="w-3.5 h-3.5" />
-                      Select Layer
-                    </button>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={<div className="w-full cursor-not-allowed" />}
+                      >
+                        <button
+                          type="button"
+                          disabled
+                          aria-disabled="true"
+                          className="flex items-center gap-2 w-full text-left px-3 py-2 text-xs rounded-lg text-muted-foreground opacity-50 pointer-events-none"
+                        >
+                          <Layers className="w-3.5 h-3.5" />
+                          Select Layer
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="right" className="text-[11px] font-medium">
+                        Upcoming feature, not ready yet
+                      </TooltipContent>
+                    </Tooltip>
 
                     <button
                       type="button"
