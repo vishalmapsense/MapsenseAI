@@ -206,6 +206,18 @@ const initSessionService = (): BaseSessionService => {
     }
   }
 
+  const isServerlessRuntime = Boolean(
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.AWS_EXECUTION_ENV ||
+      process.env.VERCEL,
+  );
+  if (!dbUri && isServerlessRuntime) {
+    console.warn(
+      "⚠️ [ADK] Supabase env vars unavailable in serverless runtime; using InMemorySessionService instead of local SQLite.",
+    );
+    return new InMemorySessionService();
+  }
+
   const fallbackUri = dbUri || "sqlite://mapsense_adk.sqlite";
   try {
     console.log(`🗄️ [ADK] Initializing SessionService (${fallbackUri})...`);
@@ -277,6 +289,14 @@ export async function POST(req: NextRequest) {
   } catch (e) {
     return new Response(JSON.stringify({ error: "Invalid JSON body" }), {
       status: 400,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  if (!bodyData || typeof bodyData !== "object" || Array.isArray(bodyData)) {
+    return new Response(JSON.stringify({ error: "Request body must be a JSON object" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" },
     });
   }
 
@@ -313,15 +333,30 @@ export async function POST(req: NextRequest) {
       ? modelId.trim()
       : "gemini-3.5-flash";
 
-  const cookieStore = await cookies();
-  const supabase = createClient(cookieStore);
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  let supabase: ReturnType<typeof createClient>;
+  let user: { id: string; email?: string } | null = null;
+  try {
+    const cookieStore = await cookies();
+    supabase = createClient(cookieStore);
+    const authRes = await supabase.auth.getUser();
+    user = authRes?.data?.user ?? null;
+  } catch (authErr: any) {
+    console.error("[ADK Chat Auth Error]", authErr);
+    return new Response(
+      JSON.stringify({
+        error: authErr?.message || "Failed to verify user session",
+      }),
+      {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      },
+    );
+  }
 
   if (!user) {
     return new Response(JSON.stringify({ error: "Unauthorized" }), {
       status: 401,
+      headers: { "Content-Type": "application/json" },
     });
   }
 
@@ -329,23 +364,87 @@ export async function POST(req: NextRequest) {
 
   const sessionId = requestedSessionId || "default_adk_session";
 
-  // Get the latest user message
-  const lastMessage = messages[messages.length - 1].content;
-  const userContent = createUserContent(lastMessage);
+  // Get and normalize the latest user message before creating ADK Content
+  const rawLastEntry = messages[messages.length - 1];
+  const rawLastContent = rawLastEntry?.content;
+  const lastMessage =
+    typeof rawLastContent === "string"
+      ? rawLastContent
+      : Array.isArray(rawLastContent)
+        ? rawLastContent
+            .map((part: any) =>
+              typeof part === "string" ? part : part?.text || "",
+            )
+            .join("")
+        : "";
 
-  const realtimeChannel =
-    typeof requestId === "string" && requestId.trim()
-      ? supabase.channel(getAdkStreamChannelName(requestId.trim()))
-      : null;
+  if (!lastMessage.trim()) {
+    return new Response(
+      JSON.stringify({ error: "Latest message content is empty or invalid" }),
+      {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      },
+    );
+  }
+
+  let userContent: ReturnType<typeof createUserContent>;
+  try {
+    userContent = createUserContent(lastMessage);
+  } catch (contentErr: any) {
+    return new Response(
+      JSON.stringify({
+        error: contentErr?.message || "Invalid user message content",
+      }),
+      {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      },
+    );
+  }
+
+  let realtimeChannel: ReturnType<typeof supabase.channel> | null = null;
+  if (typeof requestId === "string" && requestId.trim()) {
+    try {
+      realtimeChannel = supabase.channel(
+        getAdkStreamChannelName(requestId.trim()),
+      );
+    } catch (rtErr: any) {
+      console.warn(
+        "⚠️ [ADK Route] Failed to create Supabase Realtime channel (falling back to HTTP stream only):",
+        rtErr?.message || rtErr,
+      );
+      realtimeChannel = null;
+    }
+  }
+
+  let isStreamClosed = false;
 
   const stream = new ReadableStream({
+    cancel() {
+      isStreamClosed = true;
+    },
     async start(controller) {
       let eventSeq = 0;
       let broadcastChain: Promise<unknown> = Promise.resolve();
 
+      const safeCloseStream = () => {
+        if (isStreamClosed) return;
+        isStreamClosed = true;
+        try {
+          controller.close();
+        } catch {}
+      };
+
       const sendEvent = (data: any) => {
         const payload = { ...data, seq: ++eventSeq };
-        controller.enqueue(encoder.encode(JSON.stringify(payload) + "\n"));
+        if (!isStreamClosed) {
+          try {
+            controller.enqueue(encoder.encode(JSON.stringify(payload) + "\n"));
+          } catch {
+            isStreamClosed = true;
+          }
+        }
 
         // Mirror live progress events via Supabase Realtime HTTP Broadcast so
         // platforms that buffer SSR HTTP streams (like AWS Amplify Hosting)
@@ -1349,7 +1448,7 @@ export async function POST(req: NextRequest) {
         console.error("[ADK Chat Error]", err);
         sendEvent({
           type: "error",
-          message: err.message || "Internal Server Error",
+          message: err?.message || "Internal Server Error",
         });
       } finally {
         if (realtimeChannel) {
@@ -1368,7 +1467,7 @@ export async function POST(req: NextRequest) {
             console.error("Failed to close MCP Toolset", e);
           }
         }
-        controller.close();
+        safeCloseStream();
       }
     },
   });
