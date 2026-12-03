@@ -11,11 +11,13 @@ export const LOCUS_SCORE_TOOLS: ClientToolDefinition[] = [
       properties: {
         pinCodeA: {
           type: "string",
-          description: "First 6-digit Indian PIN code or postal code (e.g. '560001').",
+          description:
+            "First 6-digit Indian PIN code or postal code (e.g. '560001').",
         },
         pinCodeB: {
           type: "string",
-          description: "Second 6-digit Indian PIN code or postal code (e.g. '560103').",
+          description:
+            "Second 6-digit Indian PIN code or postal code (e.g. '560103').",
         },
         sector: {
           type: "string",
@@ -33,11 +35,13 @@ export const LOCUS_SCORE_TOOLS: ClientToolDefinition[] = [
         },
         d0: {
           type: "number",
-          description: "Tunable distance decay parameter in km (default is 0.5).",
+          description:
+            "Tunable distance decay parameter in km (default is 0.5).",
         },
         renderOnMap: {
           type: "boolean",
-          description: "Whether to render amenity POI markers and 1 km buffer boundaries on the Deck.gl map (default: true).",
+          description:
+            "Whether to render amenity POI markers and 1 km buffer boundaries on the Deck.gl map (default: true).",
         },
       },
       required: ["pinCodeA", "pinCodeB"],
@@ -73,11 +77,13 @@ export const LOCUS_SCORE_TOOLS: ClientToolDefinition[] = [
         },
         d0: {
           type: "number",
-          description: "Tunable distance decay parameter in km (default is 0.5).",
+          description:
+            "Tunable distance decay parameter in km (default is 0.5).",
         },
         renderOnMap: {
           type: "boolean",
-          description: "Whether to display amenity POI layers on the map (default: true).",
+          description:
+            "Whether to display amenity POI layers on the map (default: true).",
         },
       },
       required: ["pinCode"],
