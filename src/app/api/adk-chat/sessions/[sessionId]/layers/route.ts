@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@/utils/supabase/server";
 import { cookies } from "next/headers";
+import { resolveRequestUserContext } from "@/utils/supabase/admin";
 
 /**
  * GET — Fetch all layers for a session
@@ -62,16 +62,16 @@ export async function GET(
     const { sessionId } = await params;
 
     const cookieStore = await cookies();
-    const supabase = createClient(cookieStore);
-    const { data: { user } } = await supabase.auth.getUser();
+    const ctx = await resolveRequestUserContext(cookieStore);
 
-    if (!user) {
+    if (!ctx) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const userIds = getUserIds(user);
+    const dbClient = ctx.dbClient;
+    const userIds = ctx.effectiveUserIds;
 
-    const { data: rawLayers, error } = await supabase
+    const { data: rawLayers, error } = await dbClient
       .from("session_layers")
       .select("*")
       .in("user_id", userIds)
@@ -99,7 +99,7 @@ export async function GET(
         if (layer.geojson?._is_storage && layer.geojson?._storage_path) {
           const storagePath = layer.geojson._storage_path;
           try {
-            const { data: signedData, error: signedError } = await supabase.storage
+            const { data: signedData, error: signedError } = await dbClient.storage
               .from(STORAGE_BUCKET)
               .createSignedUrl(storagePath, 300);
 
@@ -122,7 +122,7 @@ export async function GET(
             // Fallback: server download only when payload is small enough for SSR response
             const sizeBytes = Number(layer.geojson?._size_bytes || 0);
             if (!sizeBytes || sizeBytes <= STORAGE_THRESHOLD_BYTES) {
-              const { data: fileData, error: downloadError } = await supabase.storage
+              const { data: fileData, error: downloadError } = await dbClient.storage
                 .from(STORAGE_BUCKET)
                 .download(storagePath);
 
@@ -195,12 +195,21 @@ export async function POST(
     const { action, layerIndex, layerName, geojson } = body || {};
 
     const cookieStore = await cookies();
-    const supabase = createClient(cookieStore);
-    const { data: { user } } = await supabase.auth.getUser();
+    const ctx = await resolveRequestUserContext(cookieStore);
 
-    if (!user) {
+    if (!ctx) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    if (ctx.isImpersonating) {
+      return NextResponse.json(
+        { error: "Account switch view is read-only. Exit view-as mode to modify layers." },
+        { status: 403 }
+      );
+    }
+
+    const supabase = ctx.supabase;
+    const user = ctx.actor;
 
     const userId = user.email || user.id;
 
@@ -414,12 +423,21 @@ export async function DELETE(
     const { sessionId } = await params;
 
     const cookieStore = await cookies();
-    const supabase = createClient(cookieStore);
-    const { data: { user } } = await supabase.auth.getUser();
+    const ctx = await resolveRequestUserContext(cookieStore);
 
-    if (!user) {
+    if (!ctx) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    if (ctx.isImpersonating) {
+      return NextResponse.json(
+        { error: "Account switch view is read-only. Exit view-as mode to delete layers." },
+        { status: 403 }
+      );
+    }
+
+    const supabase = ctx.supabase;
+    const user = ctx.actor;
 
     const userIds = getUserIds(user);
 

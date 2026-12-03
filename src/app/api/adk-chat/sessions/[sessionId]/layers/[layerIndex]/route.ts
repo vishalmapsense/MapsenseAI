@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@/utils/supabase/server";
 import { cookies } from "next/headers";
+import { resolveRequestUserContext } from "@/utils/supabase/admin";
 
 /**
  * DELETE — Delete a specific layer by index for a session
@@ -18,12 +18,21 @@ export async function DELETE(
     }
 
     const cookieStore = await cookies();
-    const supabase = createClient(cookieStore);
-    const { data: { user } } = await supabase.auth.getUser();
+    const ctx = await resolveRequestUserContext(cookieStore);
 
-    if (!user) {
+    if (!ctx) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    if (ctx.isImpersonating) {
+      return NextResponse.json(
+        { error: "Account switch view is read-only. Exit view-as mode to delete layers." },
+        { status: 403 }
+      );
+    }
+
+    const supabase = ctx.supabase;
+    const user = ctx.actor;
 
     const userIds = Array.from(
       new Set([user.email, user.id].filter((v): v is string => typeof v === "string" && v.trim().length > 0))

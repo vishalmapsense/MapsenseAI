@@ -1,28 +1,32 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { globalSessionService } from "../route";
-import { createClient } from "@/utils/supabase/server";
 import { cookies } from "next/headers";
+import { resolveRequestUserContext } from "@/utils/supabase/admin";
+import { resolveEffectiveSessionService } from "@/services/supabaseSessionService";
 
-export async function GET(req: NextRequest) {
+export async function GET() {
   try {
     const cookieStore = await cookies();
-    const supabase = createClient(cookieStore);
-    const { data: { user } } = await supabase.auth.getUser();
-    
-    if (!user) {
+    const ctx = await resolveRequestUserContext(cookieStore);
+
+    if (!ctx) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
-    
-    const userIds = [user.email, user.id].filter(Boolean) as string[];
+
+    const userIds = ctx.effectiveUserIds;
+    const sessionService = resolveEffectiveSessionService(
+      globalSessionService,
+      ctx.adminClientIfImpersonating,
+    );
 
     const [response, layerResult] = await Promise.all([
-      globalSessionService.listSessions({
+      sessionService.listSessions({
         appName: "MapsenseADK",
         userId: userIds.join(","),
         order: "desc",
       }),
       Promise.resolve(
-        supabase
+        ctx.dbClient
           .from("session_layers")
           .select("session_id, layer_name, created_at")
           .in("user_id", userIds)
@@ -61,7 +65,11 @@ export async function GET(req: NextRequest) {
       (a, b) => b.updatedAt - a.updatedAt
     );
 
-    return NextResponse.json({ success: true, sessions });
+    return NextResponse.json({
+      success: true,
+      sessions,
+      isImpersonating: ctx.isImpersonating,
+    });
   } catch (error: any) {
     console.error("[ADK Sessions List Error]", error);
     return NextResponse.json(

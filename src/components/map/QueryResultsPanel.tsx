@@ -205,6 +205,7 @@ function QueryCard({ data, index }: { data: QueryResultData; index: number }) {
   const [showSQL, setShowSQL] = useState(false);
   const [showLayerSelector, setShowLayerSelector] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
+  const isImpersonating = useAuthStore((state) => state.isImpersonating);
   const PAGE_SIZE = 100;
   const totalPages = Math.max(1, Math.ceil(data.rows.length / PAGE_SIZE));
   const startIndex = (currentPage - 1) * PAGE_SIZE;
@@ -319,9 +320,10 @@ function QueryCard({ data, index }: { data: QueryResultData; index: number }) {
     // Ensure NO duplicate layer in visualizationLayers
     mapStore.removeVisualizationLayer(data.queryId);
 
-    // 4. Persist to Supabase in background so the layer stays across reloads
+    // 4. Persist to Supabase in background so the layer stays across reloads (skip in read-only impersonation)
     const activeSessionId = useChatStore.getState().activeSessionId;
-    if (activeSessionId && !activeSessionId.startsWith("shared-")) {
+    const isImpersonating = useAuthStore.getState().isImpersonating;
+    if (activeSessionId && !activeSessionId.startsWith("shared-") && !isImpersonating) {
       saveLayer(activeSessionId, targetIndex, layerTitle, featureCollection).catch((err) => {
         console.warn("[QueryResultsPanel] Failed to persist layer to Supabase:", err);
       });
@@ -350,7 +352,8 @@ function QueryCard({ data, index }: { data: QueryResultData; index: number }) {
       mapStore.clearMapFeatureLayerType(layerIdx);
 
       const activeSessionId = useChatStore.getState().activeSessionId;
-      if (activeSessionId && !activeSessionId.startsWith("shared-")) {
+      const isImpersonating = useAuthStore.getState().isImpersonating;
+      if (activeSessionId && !activeSessionId.startsWith("shared-") && !isImpersonating) {
         deleteLayer(activeSessionId, layerIdx).catch((err) => {
           console.warn("[QueryResultsPanel] Failed to delete layer from Supabase:", err);
         });
@@ -456,23 +459,25 @@ function QueryCard({ data, index }: { data: QueryResultData; index: number }) {
             )}
           </div>
         </div>
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            toast.promise(
-              useChatStore.getState().removeQueryResult(data.queryId),
-              {
-                loading: 'Removing...',
-                success: 'Removed successfully',
-                error: 'Failed to remove'
-              }
-            );
-          }}
-          className="p-1.5 ml-2 text-muted-foreground hover:text-red-500 hover:bg-red-500/10 rounded transition-colors"
-          title="Delete result"
-        >
-          <Trash2 className="w-4 h-4" />
-        </button>
+        {!isImpersonating && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              toast.promise(
+                useChatStore.getState().removeQueryResult(data.queryId),
+                {
+                  loading: 'Removing...',
+                  success: 'Removed successfully',
+                  error: 'Failed to remove'
+                }
+              );
+            }}
+            className="p-1.5 ml-2 text-muted-foreground hover:text-red-500 hover:bg-red-500/10 rounded transition-colors"
+            title="Delete result"
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+        )}
       </div>
 
       {/* Card Body — Scrollable Table or SQL */}
@@ -672,7 +677,7 @@ function QueryCard({ data, index }: { data: QueryResultData; index: number }) {
               Download CSV
             </button>
 
-            {isLargeData && (
+            {isLargeData && !isImpersonating && (
               <>
                 <div className="w-px h-3 bg-border mx-1"></div>
                 <button

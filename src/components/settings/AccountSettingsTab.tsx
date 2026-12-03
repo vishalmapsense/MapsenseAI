@@ -3,8 +3,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeftRight,
   ChevronLeft,
   ChevronRight,
+  Eye,
   Loader2,
   LogIn,
   LogOut,
@@ -17,6 +19,7 @@ import {
   UserCheck,
   UserCog,
   Users,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuthStore } from "@/stores/useAuthStore";
@@ -96,8 +99,13 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
   const {
     user,
     accountProfile,
+    isImpersonating,
+    actingAs,
     isLoadingAccountProfile,
+    isSwitchingAccount,
     fetchAccountProfile,
+    switchAccount,
+    exitSwitchedAccount,
     signInWithGoogle,
     signOut,
   } = useAuthStore();
@@ -256,12 +264,22 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
         throw new Error(data?.error || "Failed to delete account");
       }
       setConfirmDeleteUser(null);
+      if (isImpersonating && actingAs?.id === target.id) {
+        await exitSwitchedAccount();
+      }
       toast.success(`Deleted account ${target.email || target.fullName}`);
       await fetchAccounts();
     } catch (err: unknown) {
       toast.error(err instanceof Error ? err.message : "Failed to delete account");
     } finally {
       setMutatingUserId(null);
+    }
+  };
+
+  const handleSwitchAccount = async (target: ManagedAccount) => {
+    const ok = await switchAccount(target.id);
+    if (ok) {
+      onCloseModal();
     }
   };
 
@@ -362,6 +380,51 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
           Sign Out
         </button>
       </div>
+
+      {/* ── Active Switched Account Banner (Admin View-As Mode) ── */}
+      {isAdmin && isImpersonating && actingAs && (
+        <div className="rounded-xl border border-indigo-300/80 dark:border-indigo-500/40 bg-indigo-50/70 dark:bg-indigo-500/10 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <UserAvatar
+              src={actingAs.avatarUrl}
+              name={actingAs.fullName}
+              email={actingAs.email}
+              sizeClass="w-9 h-9"
+            />
+            <div className="flex flex-col min-w-0">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-600 text-white">
+                  <Eye className="w-3 h-3" />
+                  Viewing Account
+                </span>
+                <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                  {actingAs.fullName}
+                </span>
+                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300">
+                  Read-only
+                </span>
+              </div>
+              <span className="text-[11px] text-zinc-600 dark:text-zinc-300 truncate mt-0.5">
+                {actingAs.email} · Joined {formatDateLabel(actingAs.joinedAt)}
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={isSwitchingAccount}
+            onClick={() => void exitSwitchedAccount()}
+            className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium transition-colors disabled:opacity-50 shrink-0 cursor-pointer"
+          >
+            {isSwitchingAccount ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <X className="w-3.5 h-3.5" />
+            )}
+            Exit View
+          </button>
+        </div>
+      )}
 
       {/* ── Admin-Only User Accounts Management Section ── */}
       {isAdmin && (
@@ -498,13 +561,18 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
                 const isSelf = acc.id === user.id;
                 const isProtected = isSelf || acc.isBootstrapAdmin;
                 const isBusy = mutatingUserId === acc.id;
+                const isCurrentlyViewing = isImpersonating && actingAs?.id === acc.id;
                 const nextRole: AccountRole = acc.role === "admin" ? "user" : "admin";
 
                 return (
                   <div
                     key={acc.id}
                     className={`p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 transition-colors ${
-                      acc.isSuspended ? "bg-red-50/30 dark:bg-red-950/10" : "hover:bg-zinc-50/80 dark:hover:bg-zinc-900/40"
+                      isCurrentlyViewing
+                        ? "bg-indigo-50/60 dark:bg-indigo-500/10"
+                        : acc.isSuspended
+                          ? "bg-red-50/30 dark:bg-red-950/10"
+                          : "hover:bg-zinc-50/80 dark:hover:bg-zinc-900/40"
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -522,6 +590,12 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
                           {isSelf && (
                             <span className="text-[9.5px] font-medium px-1.5 py-0.2 rounded bg-zinc-200/70 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
                               You
+                            </span>
+                          )}
+                          {isCurrentlyViewing && (
+                            <span className="inline-flex items-center gap-0.5 text-[9.5px] font-semibold px-1.5 py-0.2 rounded-full bg-indigo-100 text-indigo-700 border border-indigo-200 dark:bg-indigo-500/20 dark:text-indigo-300 dark:border-indigo-500/30">
+                              <Eye className="w-2.5 h-2.5" />
+                              Viewing
                             </span>
                           )}
                           {acc.role === "admin" ? (
@@ -562,6 +636,39 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
 
                     {/* Account Management Actions */}
                     <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                      {(!isSelf || isImpersonating) && (
+                        <button
+                          type="button"
+                          disabled={isBusy || isSwitchingAccount}
+                          onClick={() => {
+                            if (isCurrentlyViewing || isSelf) {
+                              void exitSwitchedAccount().then((ok) => {
+                                if (ok) onCloseModal();
+                              });
+                            } else {
+                              void handleSwitchAccount(acc);
+                            }
+                          }}
+                          title={
+                            isCurrentlyViewing || isSelf
+                              ? "Exit view-as mode and return to your own account"
+                              : `Switch view to ${acc.fullName}'s chats, layers, traces & workspace`
+                          }
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
+                            isCurrentlyViewing || isSelf
+                              ? "border-indigo-300 dark:border-indigo-500/40 bg-indigo-600 text-white hover:bg-indigo-700"
+                              : "border-indigo-200 dark:border-indigo-500/30 bg-indigo-50 dark:bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-500/20"
+                          }`}
+                        >
+                          {isSwitchingAccount ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <ArrowLeftRight className="w-3 h-3" />
+                          )}
+                          {isCurrentlyViewing || isSelf ? "Switch Back" : "Switch"}
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         disabled={!hasServiceRole || isBusy || (acc.role === "admin" && isProtected)}

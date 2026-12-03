@@ -4,6 +4,7 @@ import { ChatMessage } from "@/types/mcp.types";
 import { cn } from "@/lib/utils";
 import { User, Map, Bot, Pencil, X, Check, Loader2, CheckCircle2, AlertCircle, ShieldAlert, Zap, Sparkles } from "lucide-react";
 import { useChatStore } from "@/stores/useChatStore";
+import { useAuthStore } from "@/stores/useAuthStore";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { AgentEventInfo, AgentFailureTrace } from "@/types/mcp.types";
 import { cleanMessageContent, isInternalOrEmptyMessage } from "@/utils/messageCleaner";
@@ -392,6 +393,7 @@ export const renderMapActions = (message: ChatMessage) => {
 export const ChatMessageList: React.FC<ChatMessageListProps> = ({ messages, aiName }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const { editAndResendMessage, sendMessage, isLoading: isChatLoading } = useChatStore();
+  const isImpersonating = useAuthStore((state) => state.isImpersonating);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState("");
 
@@ -506,16 +508,18 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({ messages, aiNa
                     <div className="whitespace-pre-wrap break-all [overflow-wrap:anywhere] flex-1 min-w-0">
                       {cleanMessageContent(message.content)}
                     </div>
-                    <button
-                      onClick={() => {
-                        setEditingId(message.id);
-                        setEditValue(cleanMessageContent(message.content));
-                      }}
-                      className="opacity-0 group-hover:opacity-100 transition-opacity p-1 hover:bg-primary-foreground/20 rounded-md -mr-1 shrink-0"
-                      title="Edit and resend"
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                    </button>
+                    {!isImpersonating && (
+                      <button
+                        onClick={() => {
+                          setEditingId(message.id);
+                          setEditValue(cleanMessageContent(message.content));
+                        }}
+                        className="opacity-0 group-hover:opacity-100 transition-opacity p-1 hover:bg-primary-foreground/20 rounded-md -mr-1 shrink-0"
+                        title="Edit and resend"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 )
               ) : (
@@ -531,7 +535,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({ messages, aiNa
                   </div>
 
                   {/* Interactive Option / Confirmation Buttons */}
-                  {options.length > 0 && (
+                  {!isImpersonating && options.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 mt-2.5 pt-2 border-t border-border/40">
                       {options.map((opt, i) => (
                         <button

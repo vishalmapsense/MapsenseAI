@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
-import { createClient } from "@/utils/supabase/server";
 import { globalSessionService } from "../../../route";
 import {
   createMapActionsTraceEvent,
   reconstructSessionHistory,
 } from "@/lib/agentTraceUtils";
+import { resolveRequestUserContext } from "@/utils/supabase/admin";
+import { resolveEffectiveSessionService } from "@/services/supabaseSessionService";
 import type {
   AgentEventInfo,
   AgentFailureTrace,
@@ -21,17 +22,17 @@ export async function GET(
     const { sessionId } = await params;
 
     const cookieStore = await cookies();
-    const supabase = createClient(cookieStore);
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const ctx = await resolveRequestUserContext(cookieStore);
 
-    if (!user) {
+    if (!ctx) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const userIds = [user.email, user.id].filter(Boolean) as string[];
-    const svc = globalSessionService as any;
+    const userIds = ctx.effectiveUserIds;
+    const svc = resolveEffectiveSessionService(
+      globalSessionService,
+      ctx.adminClientIfImpersonating,
+    ) as any;
 
     const loaded =
       typeof svc.getSessionWithRawEvents === "function"
@@ -40,13 +41,13 @@ export async function GET(
             userId: userIds.join(","),
             sessionId,
           })
-        : await globalSessionService
+        : await svc
             .getSession({
               appName: "MapsenseADK",
               userId: userIds.join(","),
               sessionId,
             })
-            .then((session) =>
+            .then((session: any) =>
               session ? { session, rawEvents: session.events || [] } : undefined,
             );
 
@@ -91,13 +92,17 @@ export async function POST(
     }
 
     const cookieStore = await cookies();
-    const supabase = createClient(cookieStore);
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const ctx = await resolveRequestUserContext(cookieStore);
 
-    if (!user) {
+    if (!ctx) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    if (ctx.isImpersonating) {
+      return NextResponse.json(
+        { error: "Account switch view is read-only. Exit view-as mode to save traces." },
+        { status: 403 },
+      );
     }
 
     const body = await req.json().catch(() => null);
@@ -139,8 +144,8 @@ export async function POST(
       return NextResponse.json({ success: true, skipped: true });
     }
 
-    const userIds = [user.email, user.id].filter(Boolean) as string[];
-    const userId = user.email || user.id;
+    const userIds = ctx.effectiveUserIds;
+    const userId = ctx.effectivePrimaryUserId;
     const effectiveInvocationId =
       (typeof invocationId === "string" && invocationId.trim()) ||
       (typeof clientRequestId === "string" && clientRequestId.trim()) ||

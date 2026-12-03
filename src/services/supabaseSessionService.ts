@@ -338,7 +338,7 @@ export class SupabaseSessionService extends BaseSessionService {
           .map((u) => u.trim())
           .filter(Boolean);
         if (ids.length > 1) {
-          query = query.or(ids.map((id) => `user_id.eq.${id}`).join(","));
+          query = query.in("user_id", ids);
         } else if (ids.length === 1) {
           query = query.eq("user_id", ids[0]);
         }
@@ -795,4 +795,25 @@ export class TurnBufferedSessionService extends BaseSessionService {
 
 export function createTurnSessionBuffer(base: BaseSessionService): TurnBufferedSessionService {
   return new TurnBufferedSessionService(base);
+}
+
+let cachedAdminSessionService: SupabaseSessionService | null = null;
+let cachedAdminServiceClient: SupabaseClient | null = null;
+
+/**
+ * Returns a service-role backed SupabaseSessionService when an admin is
+ * inspecting another user's account, so RLS never blocks reading target chats/traces.
+ */
+export function resolveEffectiveSessionService(
+  base: BaseSessionService,
+  adminClient: SupabaseClient | null | undefined,
+): BaseSessionService {
+  if (!adminClient || !(base instanceof SupabaseSessionService)) {
+    return base;
+  }
+  if (!cachedAdminSessionService || cachedAdminServiceClient !== adminClient) {
+    cachedAdminSessionService = new SupabaseSessionService(adminClient);
+    cachedAdminServiceClient = adminClient;
+  }
+  return cachedAdminSessionService;
 }

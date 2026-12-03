@@ -30,10 +30,16 @@ export function setSessionLayersCache(sessionId: string, layers: any[]) {
 }
 
 /**
- * Invalidate cached layers for a session so the next fetch reads fresh data from Supabase.
+ * Invalidate cached layers for a session (or all sessions if omitted) so the next fetch reads fresh data from Supabase.
  */
-export function invalidateSessionLayerCache(sessionId: string) {
-  delete layerCache[sessionId];
+export function invalidateSessionLayerCache(sessionId?: string) {
+  if (sessionId) {
+    delete layerCache[sessionId];
+  } else {
+    for (const key of Object.keys(layerCache)) {
+      delete layerCache[key];
+    }
+  }
 }
 
 /**

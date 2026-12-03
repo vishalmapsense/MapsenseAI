@@ -213,16 +213,27 @@ export const PROVIDER_API_KEY_URLS: Record<ModelProvider, string> = {
 
 // ─── Settings Store ────────────────────────────────────────────
 
+export type SettingsTab =
+  | "general"
+  | "models"
+  | "apikeys"
+  | "theme"
+  | "account"
+  | "chat"
+  | "cache";
+
 interface ModelSettingsState {
   selectedModelId: string;
   apiKeys: Partial<Record<ModelProvider, string>>;
   ollamaBaseUrl: string;
   isSettingsOpen: boolean;
+  settingsTab: SettingsTab;
 
   setSelectedModel: (id: string) => void;
   setApiKey: (provider: ModelProvider, key: string) => void;
   setOllamaBaseUrl: (url: string) => void;
-  setSettingsOpen: (open: boolean) => void;
+  setSettingsTab: (tab: SettingsTab) => void;
+  setSettingsOpen: (open: boolean, tab?: SettingsTab) => void;
   getSelectedModel: () => AIModel | undefined;
   getApiKeyForModel: (model: AIModel) => string;
 }
@@ -234,6 +245,7 @@ export const useModelSettingsStore = create<ModelSettingsState>()(
       apiKeys: {},
       ollamaBaseUrl: process.env.NEXT_PUBLIC_OLLAMA_BASE_URL || "http://localhost:11434",
       isSettingsOpen: false,
+      settingsTab: "models",
 
       setSelectedModel: (id) => set({ selectedModelId: id }),
 
@@ -244,7 +256,13 @@ export const useModelSettingsStore = create<ModelSettingsState>()(
 
       setOllamaBaseUrl: (url) => set({ ollamaBaseUrl: url }),
 
-      setSettingsOpen: (open) => set({ isSettingsOpen: open }),
+      setSettingsTab: (settingsTab) => set({ settingsTab }),
+
+      setSettingsOpen: (open, tab) =>
+        set((state) => ({
+          isSettingsOpen: open,
+          settingsTab: tab ?? state.settingsTab,
+        })),
 
       getSelectedModel: () => {
         const { selectedModelId } = get();

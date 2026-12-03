@@ -185,51 +185,36 @@ export const queryResultService = {
       return queryResultCache[sessionId];
     }
 
-    const supabase = createClient();
+    if (sessionId.startsWith("shared-")) {
+      return [];
+    }
 
-    const { data, error } = await supabase
-      .from("query_results")
-      .select("*")
-      .eq("user_id", userId)
-      .eq("session_id", sessionId)
-      .order("timestamp", { ascending: false });
-
-    if (error) {
-      if (error.code === "42P01" || error.code === "PGRST204") {
-        console.warn("query_results table does not exist yet. Returning empty results.");
+    try {
+      const res = await fetch(`/api/adk-chat/sessions/${sessionId}/query-results`, {
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        if (res.status !== 401) {
+          console.warn(
+            `[QueryResultSync] Failed to fetch query results (HTTP ${res.status})`,
+          );
+        }
         return [];
       }
+      const data = await res.json();
+      const rawResults: QueryResultData[] = Array.isArray(data?.queryResults)
+        ? data.queryResults
+        : [];
+      const hydrated = rawResults.map((r) => enrichQueryResultWithSpatial(r));
+      queryResultCache[sessionId] = hydrated;
+      return hydrated;
+    } catch (error: any) {
       console.error(
-        "Failed to fetch query results from Supabase:",
-        error.message || error.details || JSON.stringify(error)
+        "Failed to fetch query results from server:",
+        error?.message || error,
       );
       return [];
     }
-
-    if (!data) {
-      queryResultCache[sessionId] = [];
-      return [];
-    }
-
-    const hydrated = data.map((row) => {
-      const baseResult: QueryResultData = {
-        queryId: row.query_id,
-        queryText: row.query_text,
-        columns: row.columns,
-        rows: row.rows,
-        rowCount: row.row_count,
-        totalRowCount: row.total_row_count,
-        truncated: row.truncated,
-        executionTimeMs: row.execution_time_ms,
-        toolName: row.tool_name,
-        timestamp: row.timestamp,
-        hasSpatialColumn: row.has_spatial_column,
-        spatialColumnName: row.spatial_column_name,
-      };
-      return enrichQueryResultWithSpatial(baseResult);
-    });
-    queryResultCache[sessionId] = hydrated;
-    return hydrated;
   },
 
   /**

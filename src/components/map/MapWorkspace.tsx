@@ -4,10 +4,12 @@ import React, { useState, useEffect, useRef, useMemo, useCallback } from "react"
 import { FlyToInterpolator, WebMercatorViewport } from "@deck.gl/core";
 import { ChatInput } from "@/components/chat/ChatInput";
 import { ChatOverlay } from "@/components/chat/ChatOverlay";
-import { Menu, Layers, Map as MapIcon, Globe, Moon, List, Trash2, GripVertical, X, Table2, Shapes, SlidersHorizontal, Sparkles, Search, Eye, EyeOff, Paintbrush } from "lucide-react";
+import { Menu, Layers, Map as MapIcon, Globe, Moon, List, Trash2, GripVertical, X, Table2, Shapes, SlidersHorizontal, Sparkles, Search, Eye, EyeOff, Paintbrush, ArrowLeftRight } from "lucide-react";
 import { useSidebarStore } from "@/stores/useSidebarStore";
 import { useMapStore, BaseMapType } from "@/stores/useMapStore";
 import { useChatStore } from "@/stores/useChatStore";
+import { useAuthStore } from "@/stores/useAuthStore";
+import { useModelSettingsStore } from "@/stores/useModelSettingsStore";
 import * as turf from "@turf/turf";
 import { deleteLayer as deleteLayerFromSupabase, deleteAllLayers, syncAllLayers } from "@/services/layerSyncService";
 
@@ -64,6 +66,11 @@ export const MapWorkspace = () => {
   const queryResultsPanel = useChatStore(state => state.queryResultsPanel);
   const isQueryPanelOpen = useChatStore(state => state.isQueryPanelOpen);
   const toggleQueryPanel = useChatStore(state => state.toggleQueryPanel);
+  const isImpersonating = useAuthStore(state => state.isImpersonating);
+  const actingAs = useAuthStore(state => state.actingAs);
+  const isSwitchingAccount = useAuthStore(state => state.isSwitchingAccount);
+  const exitSwitchedAccount = useAuthStore(state => state.exitSwitchedAccount);
+  const setSettingsOpen = useModelSettingsStore(state => state.setSettingsOpen);
   
   const [showBaseMapMenu, setShowBaseMapMenu] = useState(false);
   const [showLayersMenu, setShowLayersMenu] = useState(false);
@@ -307,8 +314,14 @@ export const MapWorkspace = () => {
     setDragOverIdx(idx);
   };
   const handleDragEnd = () => {
-    if (activeSessionId?.startsWith("shared-")) {
-      import("sonner").then(({ toast }) => toast.error("You are not allowed to do that. Shared sessions are read-only."));
+    if (activeSessionId?.startsWith("shared-") || isImpersonating) {
+      import("sonner").then(({ toast }) =>
+        toast.error(
+          isImpersonating
+            ? "Read-only account view: exit view-as mode to reorder saved layers."
+            : "You are not allowed to do that. Shared sessions are read-only."
+        )
+      );
       setDraggedIdx(null);
       setDragOverIdx(null);
       return;
@@ -366,6 +379,47 @@ export const MapWorkspace = () => {
             MapsenseAI
           </div>
         </div>
+
+        {/* Admin Switched-Account Floating Status Banner */}
+        {isImpersonating && actingAs && (
+          <div className="hidden sm:flex absolute top-3 left-1/2 -translate-x-1/2 z-30 pointer-events-auto items-center gap-2 px-3 py-1.5 rounded-full border border-indigo-300/80 dark:border-indigo-500/40 bg-background/95 backdrop-blur-md shadow-lg max-w-[calc(100vw-16rem)]">
+            <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-indigo-600 text-white shrink-0">
+              <Eye className="w-3 h-3" />
+              Admin View
+            </span>
+            <span className="text-xs font-semibold text-foreground truncate max-w-[140px]">
+              {actingAs.fullName}
+            </span>
+            {actingAs.email && (
+              <span className="hidden md:inline text-[11px] text-muted-foreground truncate max-w-[170px]">
+                ({actingAs.email})
+              </span>
+            )}
+            <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 shrink-0">
+              Read-only
+            </span>
+            <button
+              type="button"
+              disabled={isSwitchingAccount}
+              onClick={() => setSettingsOpen(true, "account")}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-border hover:bg-muted text-[11px] font-medium text-foreground transition-colors shrink-0 cursor-pointer"
+              title="Switch to another user account"
+            >
+              <ArrowLeftRight className="w-3 h-3" />
+              Switch
+            </button>
+            <button
+              type="button"
+              disabled={isSwitchingAccount}
+              onClick={() => void exitSwitchedAccount()}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-medium transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+              title="Exit view-as mode and return to your own account"
+            >
+              <X className="w-3 h-3" />
+              Exit
+            </button>
+          </div>
+        )}
 
         {/* Nested Features Panel (Left Sidebar) */}
         {activeLayerDetails !== null && activeLayerInfo && (
@@ -559,8 +613,14 @@ export const MapWorkspace = () => {
                       <span className="text-border">|</span>
                       <button 
                         onClick={() => {
-                          if (activeSessionId?.startsWith("shared-")) {
-                            import("sonner").then(({ toast }) => toast.error("You are not allowed to do that. Shared sessions are read-only."));
+                          if (activeSessionId?.startsWith("shared-") || isImpersonating) {
+                            import("sonner").then(({ toast }) =>
+                              toast.error(
+                                isImpersonating
+                                  ? "Read-only account view: exit view-as mode to clear saved layers."
+                                  : "You are not allowed to do that. Shared sessions are read-only."
+                              )
+                            );
                             return;
                           }
                           setMapFeatures([]);
@@ -760,8 +820,14 @@ export const MapWorkspace = () => {
                             <button
                               onClick={(e) => {
                                 e.stopPropagation();
-                                if (activeSessionId?.startsWith("shared-")) {
-                                  import("sonner").then(({ toast }) => toast.error("You are not allowed to do that. Shared sessions are read-only."));
+                                if (activeSessionId?.startsWith("shared-") || isImpersonating) {
+                                  import("sonner").then(({ toast }) =>
+                                    toast.error(
+                                      isImpersonating
+                                        ? "Read-only account view: exit view-as mode to delete saved layers."
+                                        : "You are not allowed to do that. Shared sessions are read-only."
+                                    )
+                                  );
                                   return;
                                 }
                                 removeLayer(idx);
