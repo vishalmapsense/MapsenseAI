@@ -10,6 +10,7 @@ import {
   deleteAllLayers,
   extractLayerName,
 } from "@/services/layerSyncService";
+import { summarizeMapCommandPayload } from "@/lib/agentTraceUtils";
 import { sanitizeTableName } from "@/stores/useDataReferenceStore";
 import {
   resolveFeatureProperty,
@@ -25,6 +26,11 @@ export interface CommandResult {
   code: "SUCCESS" | "ERROR";
   message: string;
   data?: any;
+  commandType?: string;
+  label?: string;
+  durationMs?: number;
+  error?: string;
+  payloadSummary?: Record<string, unknown>;
 }
 
 /**
@@ -38,6 +44,8 @@ export const executeClientCommands = async (
   const results: CommandResult[] = [];
 
   for (const cmd of commands) {
+    const startIdx = results.length;
+    const cmdStart = Date.now();
     try {
       console.log("⚙️ [MapExecutor] Executing command:", cmd.type, cmd.payload);
       switch (cmd.type) {
@@ -1805,11 +1813,27 @@ export const executeClientCommands = async (
       }
     } catch (err: any) {
       console.error(`[MapExecutor] Failed to execute ${cmd.type}:`, err);
+      const errMessage = err?.message || "Unknown error";
       results.push({
         success: false,
         code: "ERROR",
-        message: `Failed to execute ${cmd.type}: ${err.message || "Unknown error"}`,
+        message: `Failed to execute ${cmd.type}: ${errMessage}`,
+        error: errMessage,
       });
+    }
+
+    const durationMs = Date.now() - cmdStart;
+    const payloadSummary = summarizeMapCommandPayload(cmd);
+    const cmdLabel =
+      typeof cmd.payload?.label === "string" ? cmd.payload.label : undefined;
+    for (let i = startIdx; i < results.length; i++) {
+      results[i] = {
+        ...results[i],
+        commandType: cmd.type,
+        ...(cmdLabel ? { label: cmdLabel } : {}),
+        durationMs,
+        ...(payloadSummary ? { payloadSummary } : {}),
+      };
     }
   }
 

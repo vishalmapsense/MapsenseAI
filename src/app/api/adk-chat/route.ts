@@ -23,9 +23,23 @@ import {
 } from "@/utils/spatialNormalizer";
 import { callMCPProcess } from "@/app/api/mcp/handlers/mapboxHandler";
 import { grantKey, GUARDED_TOOLS, resetToolCallCounters } from "@/agents/utils/toolGuardrail";
-import { SupabaseSessionService } from "@/services/supabaseSessionService";
+import {
+  SupabaseSessionService,
+  createTurnSessionBuffer,
+} from "@/services/supabaseSessionService";
 import { ADK_STREAM_EVENT, getAdkStreamChannelName } from "@/lib/adkStreamProtocol";
 import { isSimpleLocalFileLoadPrompt } from "@/lib/adkLocalFileFastPath";
+import {
+  createAgentTraceEvent,
+  extractToolErrorInfo,
+  summarizeToolArgs,
+  summarizeToolCallsForTrace,
+} from "@/lib/agentTraceUtils";
+import type {
+  AgentEventInfo,
+  AgentFailureTrace,
+  TurnTraceStatus,
+} from "@/types/mcp.types";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -44,6 +58,33 @@ const DUCKDB_TOOL_NAMES = new Set([
   "map_style_layer",
   "map_clear_layer_style",
 ]);
+
+function buildTurnTitleFromPrompt(lastMessage: string): string {
+  let generatedTitle = "Geospatial Analysis";
+  try {
+    const cleanText = lastMessage
+      .replace(/\[ACTIVE_MAP_LAYERS\][\s\S]*?\[\/ACTIVE_MAP_LAYERS\]/g, "")
+      .replace(/\[ATTACHED_BOUNDARY_CONTEXT\][\s\S]*?\[\/ATTACHED_BOUNDARY_CONTEXT\]/g, "")
+      .replace(/\[ATTACHED_LOCAL_FILES\][\s\S]*?\[\/ATTACHED_LOCAL_FILES\]/g, "")
+      .replace(/\[MAP_SQL_CONTEXT\][\s\S]*?\[\/MAP_SQL_CONTEXT\]/g, "")
+      .replace(/\[PERMISSION_RESPONSE:[^\]]+\]/g, "")
+      .replace(/[#*`_~]/g, "")
+      .trim();
+    const firstLine = cleanText.split(/[.\n?!]/)[0].trim();
+    const words = firstLine.split(/\s+/).filter(Boolean).slice(0, 5);
+    if (words.length > 0) {
+      generatedTitle = words
+        .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+        .join(" ");
+    }
+    if (generatedTitle.length > 35) {
+      generatedTitle = generatedTitle.slice(0, 35) + "...";
+    }
+  } catch {
+    generatedTitle = lastMessage.slice(0, 25);
+  }
+  return generatedTitle || "Geospatial Analysis";
+}
 
 function buildFallbackChatText({
   agentErrors,
@@ -468,6 +509,39 @@ export async function POST(req: NextRequest) {
 
       let mcpToolsetsToClose: Array<{ close?: () => Promise<void> }> = [];
       let mcpToolsetRef: any = null;
+      const turnStartTime = Date.now();
+      const clientRequestId =
+        typeof requestId === "string" && requestId.trim() ? requestId.trim() : undefined;
+      const turnSessionService = createTurnSessionBuffer(globalSessionService);
+      let activeSession: any = null;
+      let activeTitle: string | undefined;
+      let turnInvocationId = crypto.randomUUID();
+      let hasCapturedAdkInvocationId = false;
+      let userEventPersistedInTurn = false;
+      const collectedAgentEvents: AgentEventInfo[] = [];
+      const collectedFailureTraces: AgentFailureTrace[] = [];
+
+      const recordAgentEvent = (evtInfo: AgentEventInfo) => {
+        const enriched: AgentEventInfo = {
+          ...evtInfo,
+          timestamp: evtInfo.timestamp ?? Date.now(),
+        };
+        collectedAgentEvents.push(enriched);
+        sendEvent({ type: "agent_event", event: enriched });
+      };
+
+      const recordFailureTrace = (
+        failure: Omit<AgentFailureTrace, "id" | "timestamp"> & { timestamp?: number },
+      ) => {
+        const entry: AgentFailureTrace = {
+          id: `fail_${crypto.randomUUID().slice(0, 8)}`,
+          invocationId: turnInvocationId,
+          timestamp: failure.timestamp ?? Date.now(),
+          ...failure,
+        };
+        collectedFailureTraces.push(entry);
+        return entry;
+      };
 
       try {
         // Fast-path pure browser local-file load requests so deployed serverless environments
@@ -484,48 +558,50 @@ export async function POST(req: NextRequest) {
           });
 
           const userIds = [user.email, user.id].filter(Boolean) as string[];
-          let session = await globalSessionService.getSession({
+          let session = await turnSessionService.getSession({
             appName: "MapsenseADK",
             userId: userIds.join(","),
             sessionId,
           });
-          let activeTitle: string | undefined;
+
           if (!session || (session.events && session.events.length === 0)) {
             const firstBase =
               fileLines[0]?.split("/").pop()?.slice(0, 28) || "Local File Layer";
             activeTitle = `Load ${firstBase}`.slice(0, 35);
             if (!session) {
-              session = await globalSessionService.createSession({
+              session = await turnSessionService.createSession({
                 appName: "MapsenseADK",
                 userId,
                 sessionId,
                 state: { title: activeTitle },
+                skipExistenceCheck: true,
               });
-            } else {
-              await globalSessionService.appendEvent({
+            } else if (!session.state?.title) {
+              await turnSessionService.appendEvent({
                 session,
                 event: {
                   id: crypto.randomUUID(),
-                  invocationId: crypto.randomUUID(),
+                  invocationId: turnInvocationId,
                   timestamp: Date.now(),
-                  source: "system",
                   actions: { stateDelta: { title: activeTitle } },
                 } as any,
               });
             }
           }
+          activeSession = session;
 
-          await globalSessionService.appendEvent({
+          await turnSessionService.appendEvent({
             session,
             event: {
               id: crypto.randomUUID(),
-              invocationId: crypto.randomUUID(),
+              invocationId: turnInvocationId,
               timestamp: Date.now(),
               author: "user",
               content: userContent,
               actions: {},
             } as any,
           });
+          userEventPersistedInTurn = true;
 
           const fastCommands: MapCommand[] = fileLines.map((filePath, idx) => ({
             type: "LOAD_URL",
@@ -536,16 +612,39 @@ export async function POST(req: NextRequest) {
           }));
           fastCommands.push({ type: "FIT_BOUNDS", payload: {} });
 
+          const fastToolCalls = fastCommands
+            .filter((c) => c.type === "LOAD_URL")
+            .map((c) => ({
+              toolName: "map_load_url",
+              arguments: c.payload,
+              result: { status: "scheduled" },
+            }));
+
+          for (const tc of fastToolCalls) {
+            recordAgentEvent({
+              agentName: "fast_path",
+              type: "tool_call",
+              description: `🛠️ Loaded local file \`${tc.arguments?.label || tc.arguments?.url || "file"}\``,
+              toolName: tc.toolName,
+              argsSummary: summarizeToolArgs(tc.arguments),
+            });
+          }
+          recordAgentEvent({
+            agentName: "fast_path",
+            type: "completion",
+            description: "✅ Scheduled local file layer load",
+          });
+
           const fileListMd = fileLines
             .map((f) => `\`${f.split("/").pop() || f}\``)
             .join(", ");
           const responseText = `Loaded ${fileListMd} in your browser and fitted the map view to the dataset.\n\nYou can inspect rows in the **Query Results Panel** (for CSV/Parquet) or ask questions / run DuckDB SQL on this layer.`;
 
-          await globalSessionService.appendEvent({
+          await turnSessionService.appendEvent({
             session,
             event: {
               id: crypto.randomUUID(),
-              invocationId: crypto.randomUUID(),
+              invocationId: turnInvocationId,
               timestamp: Date.now(),
               author: "model",
               content: { role: "model", parts: [{ text: responseText }] },
@@ -553,19 +652,47 @@ export async function POST(req: NextRequest) {
             } as any,
           });
 
+          const durationMs = Date.now() - turnStartTime;
+          turnSessionService.enqueueTraceEvent(
+            session,
+            createAgentTraceEvent({
+              invocationId: turnInvocationId,
+              kind: "agent_trace",
+              trace: {
+                invocationId: turnInvocationId,
+                clientRequestId,
+                status: "success",
+                modelId: "fast_path",
+                durationMs,
+                startedAt: turnStartTime,
+                completedAt: Date.now(),
+                userPromptPreview: lastMessage.slice(0, 140),
+                assistantText: responseText,
+                agentEvents: collectedAgentEvents,
+                toolCalls: summarizeToolCallsForTrace(fastToolCalls),
+                usage: {
+                  promptTokenCount: 0,
+                  candidatesTokenCount: 0,
+                  totalTokenCount: 0,
+                },
+                errors: [],
+              },
+            }),
+          );
+          await turnSessionService.flush(session);
+
           sendEvent({ type: "stream", message: responseText });
           sendEvent({ type: "status", message: "Finalizing response..." });
           sendEvent({
             type: "result",
             data: {
+              invocationId: turnInvocationId,
+              clientRequestId,
+              traceStatus: "success",
+              durationMs,
+              modelId: "fast_path",
               content: { text: responseText, commands: [] },
-              toolCalls: fastCommands
-                .filter((c) => c.type === "LOAD_URL")
-                .map((c) => ({
-                  toolName: "map_load_url",
-                  arguments: c.payload,
-                  result: { status: "scheduled" },
-                })),
+              toolCalls: fastToolCalls,
               clientToolCommands: fastCommands,
               attachedFiles: fileLines,
               usage: {
@@ -615,71 +742,42 @@ export async function POST(req: NextRequest) {
         const runner = new Runner({
           appName: "MapsenseADK",
           agent: rootAgent,
-          sessionService: globalSessionService,
+          sessionService: turnSessionService,
           artifactService: globalArtifactService,
           memoryService: globalMemoryService,
         });
 
         const userIds = [user.email, user.id].filter(Boolean) as string[];
-        let session = await runner.sessionService.getSession({
+        let session = await turnSessionService.getSession({
           appName: runner.appName,
           userId: userIds.join(","),
           sessionId: sessionId,
         });
 
-        let isNewSession = false;
         if (!session) {
-          isNewSession = true;
-          session = await runner.sessionService.createSession({
+          activeTitle = buildTurnTitleFromPrompt(lastMessage);
+          session = await turnSessionService.createSession({
             appName: runner.appName,
             userId: userId,
             sessionId: sessionId,
+            state: { title: activeTitle },
+            skipExistenceCheck: true,
           });
-        }
-        let activeTitle: string | undefined;
-
-        if (isNewSession || (session.events && session.events.length === 0)) {
-          // Zero-cost, instantaneous title extraction to conserve user LLM quota
-          let generatedTitle = "Geospatial Analysis";
-          try {
-            const cleanText = lastMessage
-              .replace(/\[ACTIVE_MAP_LAYERS\][\s\S]*?\[\/ACTIVE_MAP_LAYERS\]/g, "")
-              .replace(/\[ATTACHED_BOUNDARY_CONTEXT\][\s\S]*?\[\/ATTACHED_BOUNDARY_CONTEXT\]/g, "")
-              .replace(/\[ATTACHED_LOCAL_FILES\][\s\S]*?\[\/ATTACHED_LOCAL_FILES\]/g, "")
-              .replace(/\[MAP_SQL_CONTEXT\][\s\S]*?\[\/MAP_SQL_CONTEXT\]/g, "")
-              .replace(/\[PERMISSION_RESPONSE:[^\]]+\]/g, "")
-              .replace(/[#*`_~]/g, "")
-              .trim();
-            const firstLine = cleanText.split(/[.\n?!]/)[0].trim();
-            const words = firstLine.split(/\s+/).filter(Boolean).slice(0, 5);
-            if (words.length > 0) {
-              generatedTitle = words
-                .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
-                .join(" ");
-            }
-            if (generatedTitle.length > 35) {
-              generatedTitle = generatedTitle.slice(0, 35) + "...";
-            }
-          } catch (e) {
-            generatedTitle = lastMessage.slice(0, 25);
-          }
-
-          activeTitle = generatedTitle;
-
-          // Save title to session state
-          await runner.sessionService.appendEvent({
+        } else if (session.events && session.events.length === 0 && !session.state?.title) {
+          activeTitle = buildTurnTitleFromPrompt(lastMessage);
+          await turnSessionService.appendEvent({
             session,
             event: {
               id: crypto.randomUUID(),
-              invocationId: crypto.randomUUID(),
+              invocationId: turnInvocationId,
               timestamp: Date.now(),
-              source: "system",
               actions: {
-                stateDelta: { title: generatedTitle },
+                stateDelta: { title: activeTitle },
               },
             } as any,
           });
         }
+        activeSession = session;
 
         const clientToolCommands: MapCommand[] = [];
         const toolCallsMade: any[] = [];
@@ -750,6 +848,11 @@ export async function POST(req: NextRequest) {
             sessionId: session.id,
             newMessage: currentInput,
           })) {
+          if (!hasCapturedAdkInvocationId && event.invocationId) {
+            turnInvocationId = event.invocationId;
+            hasCapturedAdkInvocationId = true;
+            userEventPersistedInTurn = true;
+          }
           // Ignore internal context compaction events generated by TokenBasedContextCompactor
           if (isCompactedEvent(event) || (event as any).isCompacted) {
             console.log(`ℹ️ [ADK Route] Skipping internal context compaction event (${event.id || "compacted"})`);
@@ -790,14 +893,12 @@ export async function POST(req: NextRequest) {
                 });
 
                 if (agentName && agentName !== "user") {
-                  sendEvent({
-                    type: "agent_event",
-                    event: {
-                      agentName,
-                      type: "tool_call",
-                      description: `🛠️ Called tool \`${call.name}\``,
-                      toolName: call.name,
-                    },
+                  recordAgentEvent({
+                    agentName,
+                    type: "tool_call",
+                    description: `🛠️ Called tool \`${call.name}\``,
+                    toolName: call.name,
+                    argsSummary: summarizeToolArgs(call.args),
                   });
                 }
 
@@ -805,6 +906,7 @@ export async function POST(req: NextRequest) {
                   toolName: call.name,
                   arguments: call.args,
                   result: null,
+                  ...(agentName ? { _agentName: agentName } : {}),
                 });
 
                 // Map to frontend map command
@@ -863,6 +965,25 @@ export async function POST(req: NextRequest) {
                           agent: "route",
                           code: "FETCH_FAILED",
                           message: `Failed to load spatial data from URL: ${msg}`,
+                        });
+                        recordAgentEvent({
+                          agentName: "route",
+                          type: "error",
+                          description: `❌ Failed to load URL: ${msg.substring(0, 120)}`,
+                          toolName: "map_load_url",
+                          errorCode: "FETCH_FAILED",
+                          errorMessage: msg,
+                          status: "error",
+                        });
+                        recordFailureTrace({
+                          agentName: "route",
+                          phase: "spatial_fetch",
+                          errorCode: "FETCH_FAILED",
+                          message: `Failed to load spatial data from URL: ${msg}`,
+                          toolName: "map_load_url",
+                          toolArgsSummary: summarizeToolArgs({ url: urlArg, label: labelArg }),
+                          stack: e instanceof Error ? e.stack?.slice(0, 1000) : undefined,
+                          recoverable: true,
                         });
                       }
                     }
@@ -934,6 +1055,33 @@ export async function POST(req: NextRequest) {
                 );
                 if (match) {
                   match.result = res.response;
+                }
+
+                const toolErrorInfo = res.name
+                  ? extractToolErrorInfo(res.name, res.response)
+                  : null;
+                if (toolErrorInfo) {
+                  const failingAgent =
+                    match?._agentName || agentName || lastActiveAgent || "unknown_agent";
+                  recordAgentEvent({
+                    agentName: failingAgent,
+                    type: "error",
+                    description: `❌ Tool \`${res.name}\` ${toolErrorInfo.status === "blocked" ? "blocked" : "failed"}: ${toolErrorInfo.errorMessage.slice(0, 120)}`,
+                    toolName: res.name,
+                    errorCode: toolErrorInfo.errorCode,
+                    errorMessage: toolErrorInfo.errorMessage,
+                    status: toolErrorInfo.status,
+                  });
+                  recordFailureTrace({
+                    agentName: failingAgent,
+                    phase:
+                      toolErrorInfo.status === "blocked" ? "guardrail" : "tool_execution",
+                    errorCode: toolErrorInfo.errorCode,
+                    message: toolErrorInfo.errorMessage,
+                    toolName: res.name,
+                    toolArgsSummary: summarizeToolArgs(match?.arguments),
+                    recoverable: true,
+                  });
                 }
 
                 // ─── Spatial Data: Check if afterToolCallback already intercepted ───
@@ -1101,16 +1249,22 @@ export async function POST(req: NextRequest) {
               message: evt.errorMessage,
             });
 
+            recordFailureTrace({
+              agentName: agentName || "unknown_agent",
+              phase: routingErrorDetected ? "routing" : "model_inference",
+              errorCode,
+              message: evt.errorMessage,
+              recoverable: routingErrorDetected && !fatalToolUnavailable,
+            });
+
             // Send a distinct agent_event for the error (not mixed into chat stream)
-            sendEvent({
-              type: "agent_event",
-              event: {
-                agentName: agentName || "unknown_agent",
-                type: "error",
-                description: `❌ Error: ${evt.errorMessage.substring(0, 120)}`,
-                errorCode,
-                errorMessage: evt.errorMessage,
-              },
+            recordAgentEvent({
+              agentName: agentName || "unknown_agent",
+              type: "error",
+              description: `❌ Error: ${evt.errorMessage.substring(0, 120)}`,
+              errorCode,
+              errorMessage: evt.errorMessage,
+              status: "error",
             });
 
             if (fatalToolUnavailable) {
@@ -1120,14 +1274,11 @@ export async function POST(req: NextRequest) {
 
           if (event.usageMetadata && agentName && agentName !== "user") {
             const tokens = event.usageMetadata.totalTokenCount;
-            sendEvent({
-              type: "agent_event",
-              event: {
-                agentName,
-                type: "completion",
-                description: `✅ Completed task (⚡ ${tokens} tokens)`,
-                tokens,
-              },
+            recordAgentEvent({
+              agentName,
+              type: "completion",
+              description: `✅ Completed task (⚡ ${tokens} tokens)`,
+              tokens,
             });
           }
 
@@ -1141,13 +1292,30 @@ export async function POST(req: NextRequest) {
           }
         }
           } catch (adkError: any) {
+            if (!hasCapturedAdkInvocationId && Array.isArray(session.events) && session.events.length > 0) {
+              const lastEvt = session.events[session.events.length - 1];
+              if (lastEvt?.invocationId) {
+                turnInvocationId = lastEvt.invocationId;
+                hasCapturedAdkInvocationId = true;
+                userEventPersistedInTurn = true;
+              }
+            }
             const errMsg = adkError?.message || String(adkError);
+            const errStack = adkError?.stack ? String(adkError.stack).slice(0, 1200) : undefined;
             console.error(`❌ [ADK Route] Runner error: ${errMsg}`);
 
             // Detect the specific "model output must contain either output text or tool calls" error
             if (errMsg.includes("model output") || errMsg.includes("both be empty") || errMsg.includes("cannot both be empty")) {
               emptyOutputErrorDetected = true;
               console.warn(`⚠️ [ADK Route] Empty model output detected — will retry if retries remain.`);
+              recordFailureTrace({
+                agentName: lastActiveAgent || "model",
+                phase: "model_inference",
+                errorCode: "EMPTY_OUTPUT_RETRY",
+                message: errMsg,
+                stack: errStack,
+                recoverable: retryCount < maxRetries,
+              });
             } else if (errMsg.includes("is not found in the toolsDict")) {
               const missingTool = extractMissingToolFromError(errMsg);
               const errCode = isDesignatedToolOwner(lastActiveAgent, missingTool)
@@ -1165,15 +1333,22 @@ export async function POST(req: NextRequest) {
                 code: errCode,
                 message: errMsg.substring(0, 300),
               });
-              sendEvent({
-                type: "agent_event",
-                event: {
-                  agentName: lastActiveAgent,
-                  type: "error",
-                  description: `❌ Error: ${errMsg.substring(0, 120)}`,
-                  errorCode: errCode,
-                  errorMessage: errMsg,
-                },
+              recordFailureTrace({
+                agentName: lastActiveAgent,
+                phase: errCode === "TOOL_UNAVAILABLE" ? "tool_execution" : "routing",
+                errorCode: errCode,
+                message: errMsg,
+                toolName: missingTool || undefined,
+                stack: errStack,
+                recoverable: !fatalToolUnavailable && retryCount < maxRetries,
+              });
+              recordAgentEvent({
+                agentName: lastActiveAgent,
+                type: "error",
+                description: `❌ Error: ${errMsg.substring(0, 120)}`,
+                errorCode: errCode,
+                errorMessage: errMsg,
+                status: "error",
               });
             } else {
               // For other thrown errors, track and break
@@ -1181,6 +1356,22 @@ export async function POST(req: NextRequest) {
                 agent: lastActiveAgent || "adk_runner",
                 code: "RUNNER_ERROR",
                 message: errMsg.substring(0, 300),
+              });
+              recordFailureTrace({
+                agentName: lastActiveAgent || "adk_runner",
+                phase: "model_inference",
+                errorCode: "RUNNER_ERROR",
+                message: errMsg,
+                stack: errStack,
+                recoverable: false,
+              });
+              recordAgentEvent({
+                agentName: lastActiveAgent || "adk_runner",
+                type: "error",
+                description: `❌ Runner Error: ${errMsg.substring(0, 120)}`,
+                errorCode: "RUNNER_ERROR",
+                errorMessage: errMsg,
+                status: "error",
               });
             }
           }
@@ -1212,6 +1403,13 @@ export async function POST(req: NextRequest) {
               agent: "model",
               code: "EMPTY_OUTPUT",
               message: "The AI model returned an empty response after retries. This can happen due to context overload or API issues. Please try again with a simpler prompt.",
+            });
+            recordFailureTrace({
+              agentName: "model",
+              phase: "model_inference",
+              errorCode: "EMPTY_OUTPUT",
+              message: "The AI model returned an empty response after retries.",
+              recoverable: false,
             });
             if (!finalResponseText.trim()) {
               finalResponseText = "⚠️ The AI model returned an empty response. This can happen when the context is too large or the API is under load. Please try your request again.";
@@ -1268,6 +1466,14 @@ export async function POST(req: NextRequest) {
           `${errorLines}${loadDetail}\n\n` +
           `No location, route, or map layer was fetched or rendered.`;
         clientToolCommands.length = 0;
+        recordFailureTrace({
+          agentName: "route",
+          phase: "guardrail",
+          errorCode: "ZERO_HALLUCINATION_GUARD",
+          message: "Blocked response and cleared map commands because required spatial/data tool failed.",
+          diagnostic: (mcpToolsetRef as any)?.lastLoadError || undefined,
+          recoverable: false,
+        });
       }
 
       // ─── Process Spatial Data Buffer (from afterToolCallback interception) ───
@@ -1414,6 +1620,15 @@ export async function POST(req: NextRequest) {
               code: "FETCH_FAILED",
               message: `Failed to auto-load URL from your message: ${msg}`,
             });
+            recordFailureTrace({
+              agentName: "route",
+              phase: "spatial_fetch",
+              errorCode: "FETCH_FAILED",
+              message: `Failed to auto-load URL from your message: ${msg}`,
+              toolArgsSummary: summarizeToolArgs({ url: promptUrlMatch[0] }),
+              stack: e instanceof Error ? e.stack?.slice(0, 1000) : undefined,
+              recoverable: true,
+            });
           }
         }
 
@@ -1554,11 +1769,69 @@ export async function POST(req: NextRequest) {
           }
         }
 
+        const sanitizedToolCalls = toolCallsMade.map(({ _agentName, ...tc }) => tc);
+        const durationMs = Date.now() - turnStartTime;
+        const hasBlockingFailure =
+          hasBlockingToolError ||
+          (!finalResponseText.trim() && commandsToSend.length === 0 && collectedFailureTraces.length > 0) ||
+          agentErrors.some((e) => e.code !== "TOOL_ERROR");
+        const traceStatus: TurnTraceStatus = hasBlockingFailure
+          ? "error"
+          : collectedFailureTraces.length > 0
+            ? "partial_failure"
+            : "success";
+
+        // Ensure user prompt is recorded even if runner failed before appending user event
+        if (!userEventPersistedInTurn) {
+          await turnSessionService.appendEvent({
+            session,
+            event: {
+              id: crypto.randomUUID(),
+              invocationId: turnInvocationId,
+              timestamp: turnStartTime,
+              author: "user",
+              content: userContent,
+              actions: {},
+            } as any,
+          });
+          userEventPersistedInTurn = true;
+        }
+
+        turnSessionService.enqueueTraceEvent(
+          session,
+          createAgentTraceEvent({
+            invocationId: turnInvocationId,
+            kind: traceStatus === "success" ? "agent_trace" : "failure_trace",
+            trace: {
+              invocationId: turnInvocationId,
+              clientRequestId,
+              status: traceStatus,
+              modelId: selectedModelId,
+              durationMs,
+              startedAt: turnStartTime,
+              completedAt: Date.now(),
+              userPromptPreview: lastMessage.slice(0, 140),
+              assistantText: finalResponseText,
+              agentEvents: collectedAgentEvents,
+              toolCalls: summarizeToolCallsForTrace(sanitizedToolCalls),
+              usage: finalUsage,
+              errors: collectedFailureTraces,
+            },
+          }),
+        );
+
+        await turnSessionService.flush(session);
+
         sendEvent({
           type: "result",
           data: {
+            invocationId: turnInvocationId,
+            clientRequestId,
+            traceStatus,
+            durationMs,
+            modelId: selectedModelId,
             content: { text: finalResponseText, commands: [] },
-            toolCalls: toolCallsMade,
+            toolCalls: sanitizedToolCalls,
             clientToolCommands: commandsToSend,
             attachedFiles: attachedFileLines.length > 0 ? attachedFileLines : undefined,
             // Only send the final (last) query result to avoid cluttering the UI with intermediate retries
@@ -1566,15 +1839,106 @@ export async function POST(req: NextRequest) {
             usage: finalUsage,
             title: activeTitle,
             errors: agentErrors.length > 0 ? agentErrors : undefined,
+            failureTraces: collectedFailureTraces.length > 0 ? collectedFailureTraces : undefined,
           },
         });
       } catch (err: any) {
         console.error("[ADK Chat Error]", err);
+        const errMessage = err?.message || "Internal Server Error";
+        const errStack = err?.stack ? String(err.stack).slice(0, 1200) : undefined;
+        let traceSaved = false;
+
+        try {
+          const userIds = [user.email, user.id].filter(Boolean) as string[];
+          if (!activeSession) {
+            activeSession = await turnSessionService.getSession({
+              appName: "MapsenseADK",
+              userId: userIds.join(","),
+              sessionId,
+            });
+            if (!activeSession) {
+              activeTitle = buildTurnTitleFromPrompt(lastMessage);
+              activeSession = await turnSessionService.createSession({
+                appName: "MapsenseADK",
+                userId,
+                sessionId,
+                state: { title: activeTitle },
+                skipExistenceCheck: true,
+              });
+            }
+          }
+
+          if (!userEventPersistedInTurn) {
+            await turnSessionService.appendEvent({
+              session: activeSession,
+              event: {
+                id: crypto.randomUUID(),
+                invocationId: turnInvocationId,
+                timestamp: turnStartTime,
+                author: "user",
+                content: userContent,
+                actions: {},
+              } as any,
+            });
+            userEventPersistedInTurn = true;
+          }
+
+          const initFailure = recordFailureTrace({
+            agentName: "adk_route",
+            phase: "agent_init",
+            errorCode: err?.code ? String(err.code) : "ROUTE_EXCEPTION",
+            message: errMessage,
+            stack: errStack,
+            recoverable: false,
+          });
+          recordAgentEvent({
+            agentName: "adk_route",
+            type: "error",
+            description: `❌ Fatal Error: ${errMessage.slice(0, 120)}`,
+            errorCode: initFailure.errorCode,
+            errorMessage: errMessage,
+            status: "error",
+          });
+
+          const durationMs = Date.now() - turnStartTime;
+          turnSessionService.enqueueTraceEvent(
+            activeSession,
+            createAgentTraceEvent({
+              invocationId: turnInvocationId,
+              kind: "failure_trace",
+              trace: {
+                invocationId: turnInvocationId,
+                clientRequestId,
+                status: "error",
+                modelId: selectedModelId,
+                durationMs,
+                startedAt: turnStartTime,
+                completedAt: Date.now(),
+                userPromptPreview: lastMessage.slice(0, 140),
+                assistantText: `### ⚠️ API Error\n\n${errMessage}`,
+                agentEvents: collectedAgentEvents,
+                toolCalls: [],
+                errors: collectedFailureTraces,
+              },
+            }),
+          );
+          await turnSessionService.flush(activeSession);
+          traceSaved = true;
+        } catch (persistErr) {
+          console.error("[ADK Chat Error] Failed to persist failure trace:", persistErr);
+        }
+
         sendEvent({
           type: "error",
-          message: err?.message || "Internal Server Error",
+          message: errMessage,
+          traceSaved,
+          invocationId: turnInvocationId,
+          clientRequestId,
         });
       } finally {
+        await turnSessionService.flush().catch((flushErr) => {
+          console.warn("[ADK Route] Final flush warning:", flushErr);
+        });
         if (realtimeChannel) {
           try {
             await Promise.race([

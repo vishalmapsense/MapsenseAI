@@ -18,10 +18,75 @@ export interface TokenUsage {
 
 export interface AgentEventInfo {
   agentName: string;
-  type: "tool_call" | "completion";
+  type: "tool_call" | "tool_result" | "completion" | "error" | "handoff" | "info";
   description: string;
   toolName?: string;
   tokens?: number;
+  timestamp?: number;
+  errorCode?: string;
+  errorMessage?: string;
+  durationMs?: number;
+  status?: "ok" | "error" | "blocked";
+  argsSummary?: Record<string, unknown>;
+}
+
+export type FailureTracePhase =
+  | "agent_init"
+  | "model_inference"
+  | "tool_execution"
+  | "spatial_fetch"
+  | "routing"
+  | "guardrail"
+  | "client_request"
+  | "stream"
+  | "map_execution"
+  | "unknown";
+
+export interface AgentFailureTrace {
+  id: string;
+  invocationId?: string;
+  agentName: string;
+  phase: FailureTracePhase;
+  errorCode: string;
+  message: string;
+  toolName?: string;
+  toolArgsSummary?: Record<string, unknown>;
+  httpStatus?: number;
+  stack?: string;
+  diagnostic?: string;
+  recoverable?: boolean;
+  timestamp: number;
+}
+
+export interface MapActionTrace {
+  commandType: string;
+  label?: string;
+  success: boolean;
+  code: "SUCCESS" | "ERROR";
+  message: string;
+  error?: string;
+  durationMs?: number;
+  payloadSummary?: Record<string, unknown>;
+  timestamp: number;
+}
+
+export type TurnTraceStatus = "success" | "partial_failure" | "error";
+
+export interface TurnTraceSummary {
+  invocationId: string;
+  clientRequestId?: string;
+  status: TurnTraceStatus;
+  modelId?: string;
+  durationMs?: number;
+  startedAt?: number;
+  completedAt?: number;
+  userPromptPreview?: string;
+  agentEvents: AgentEventInfo[];
+  toolCalls: MCPToolCall[];
+  usage?: TokenUsage;
+  errors: AgentFailureTrace[];
+  mapActions: MapActionTrace[];
+  executionMessages: string[];
 }
 
 /** Supported deck.gl visualization layer types */
@@ -72,12 +137,18 @@ export interface ChatMessage {
   role: MessageRole;
   content: string;
   timestamp: number;
+  invocationId?: string;
   toolCalls?: MCPToolCall[];
   isLoading?: boolean;
   statusMessage?: string;
   agentEvents?: AgentEventInfo[];
   usage?: TokenUsage;
   executionMessages?: string[];
+  mapActions?: MapActionTrace[];
+  errors?: AgentFailureTrace[];
+  traceStatus?: TurnTraceStatus;
+  durationMs?: number;
+  modelId?: string;
   queryResults?: QueryResultData[];
   suggestions?: string[];
 }

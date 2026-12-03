@@ -3,9 +3,14 @@
  * ─────────────────────────────────────────────────────────────
  * Custom ADK BaseSessionService implementation backed by Supabase.
  * Replaces MikroORM / SQLite with HTTPS Supabase REST API calls.
- * 
- * Works reliably in Serverless (AWS Lambda / Amplify) environments
- * where raw TCP sockets, SQLite files, or IPv6 are unavailable or ephemeral.
+ *
+ * Optimizations:
+ * - Reuses a module-level Supabase client instance
+ * - Fetches session + events in parallel (1 RTT instead of 2)
+ * - Separates ADK conversational events from _traceKind trace/map-action rows
+ * - Supports batched event writes (`appendEventsBatch`) and per-turn
+ *   request buffering (`TurnBufferedSessionService`) so a full multi-agent
+ *   turn persists in 1 batch insert + 1 session update instead of 15-30 calls.
  * ─────────────────────────────────────────────────────────────
  */
 
@@ -22,8 +27,12 @@ import {
   type AppendEventRequest,
 } from "@google/adk";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
+import { isTraceEvent, type StoredTraceEventRecord } from "@/lib/agentTraceUtils";
+
+let sharedSupabaseClient: SupabaseClient | null = null;
 
 function getSupabaseClient(): SupabaseClient {
+  if (sharedSupabaseClient) return sharedSupabaseClient;
   const url =
     process.env.NEXT_PUBLIC_SUPABASE_URL ||
     "https://socopvqqhgehxflnyezr.supabase.co";
@@ -31,7 +40,8 @@ function getSupabaseClient(): SupabaseClient {
     process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
     "";
-  return createClient(url, key);
+  sharedSupabaseClient = createClient(url, key);
+  return sharedSupabaseClient;
 }
 
 /**
@@ -71,8 +81,14 @@ export function normalizeEventForADK(raw: any): any {
 
       // 2. Validate oneof data fields
       const hasText = typeof part.text === "string" && part.text.length > 0;
-      const hasFnCall = part.functionCall && typeof part.functionCall === "object" && typeof part.functionCall.name === "string";
-      const hasFnResp = part.functionResponse && typeof part.functionResponse === "object" && typeof part.functionResponse.name === "string";
+      const hasFnCall =
+        part.functionCall &&
+        typeof part.functionCall === "object" &&
+        typeof part.functionCall.name === "string";
+      const hasFnResp =
+        part.functionResponse &&
+        typeof part.functionResponse === "object" &&
+        typeof part.functionResponse.name === "string";
       const hasInline = !!part.inlineData;
       const hasFile = !!part.fileData;
 
@@ -80,7 +96,10 @@ export function normalizeEventForADK(raw: any): any {
         validParts.push(part);
       } else {
         // Drop empty parts without oneof data
-        console.warn("[normalizeEventForADK] Dropped part lacking oneof data field:", JSON.stringify(p).substring(0, 100));
+        console.warn(
+          "[normalizeEventForADK] Dropped part lacking oneof data field:",
+          JSON.stringify(p).substring(0, 100),
+        );
       }
     }
 
@@ -107,6 +126,19 @@ export function normalizeEventForADK(raw: any): any {
   return evt;
 }
 
+export interface ExtendedCreateSessionRequest extends CreateSessionRequest {
+  skipExistenceCheck?: boolean;
+}
+
+export interface ExtendedDeleteSessionRequest extends DeleteSessionRequest {
+  skipLayers?: boolean;
+}
+
+export interface SessionWithRawEvents {
+  session: Session;
+  rawEvents: any[];
+}
+
 export class SupabaseSessionService extends BaseSessionService {
   private supabase: SupabaseClient;
   private knownSessionIds = new Set<string>();
@@ -116,25 +148,31 @@ export class SupabaseSessionService extends BaseSessionService {
     this.supabase = customClient || getSupabaseClient();
   }
 
+  markSessionKnown(sessionId: string) {
+    if (sessionId) this.knownSessionIds.add(sessionId);
+  }
+
   async createSession({
     appName,
     userId,
     state,
     sessionId,
-  }: CreateSessionRequest): Promise<Session> {
+    skipExistenceCheck = false,
+  }: ExtendedCreateSessionRequest): Promise<Session> {
     const id = sessionId || crypto.randomUUID();
     const now = new Date();
 
-    // Check if session already exists
-    const { data: existing } = await this.supabase
-      .from("sessions")
-      .select("*")
-      .eq("id", id)
-      .maybeSingle();
+    if (!skipExistenceCheck) {
+      const { data: existing } = await this.supabase
+        .from("sessions")
+        .select("id")
+        .eq("id", id)
+        .maybeSingle();
 
-    if (existing) {
-      this.knownSessionIds.add(id);
-      return this.getSession({ appName, userId, sessionId: id }) as Promise<Session>;
+      if (existing) {
+        this.knownSessionIds.add(id);
+        return this.getSession({ appName, userId, sessionId: id }) as Promise<Session>;
+      }
     }
 
     const sessionState = state || {};
@@ -149,6 +187,12 @@ export class SupabaseSessionService extends BaseSessionService {
     });
 
     if (error) {
+      if (error.code === "23505") {
+        // Race condition: session was created concurrently
+        this.knownSessionIds.add(id);
+        const existingSession = await this.getSession({ appName, userId, sessionId: id });
+        if (existingSession) return existingSession;
+      }
       console.error("[SupabaseSessionService] Error creating session in Supabase:", error);
     } else {
       this.knownSessionIds.add(id);
@@ -164,82 +208,107 @@ export class SupabaseSessionService extends BaseSessionService {
     });
   }
 
-  async getSession({
+  async getSessionWithRawEvents({
     appName,
     userId,
     sessionId,
     config,
-  }: GetSessionRequest): Promise<Session | undefined> {
+  }: GetSessionRequest): Promise<SessionWithRawEvents | undefined> {
     try {
-      // 1. Fetch session record
-      const { data: sessionData, error: sErr } = await this.supabase
-        .from("sessions")
-        .select("*")
-        .eq("id", sessionId)
-        .maybeSingle();
-
-      if (sErr || !sessionData) {
-        return undefined;
-      }
-
-      this.knownSessionIds.add(sessionData.id);
-
-      // If userId is provided, ensure session belongs to user (support comma-separated userIds for email/UUID)
-      if (userId) {
-        const allowedIds = userId.split(",").map((u) => u.trim().toLowerCase()).filter(Boolean);
-        const recordUserId = (sessionData.user_id || "").toLowerCase();
-        if (allowedIds.length > 0 && !allowedIds.includes(recordUserId)) {
-          // If neither matches, return undefined
-          return undefined;
-        }
-      }
-
-      // 2. Fetch events for this session
-      let query = this.supabase
+      let eventsQuery = this.supabase
         .from("events")
         .select("id, app_name, user_id, session_id, invocation_id, timestamp, event_data")
         .eq("session_id", sessionId)
         .order("timestamp", { ascending: true });
 
       if (config?.afterTimestamp) {
-        query = query.gt("timestamp", new Date(config.afterTimestamp).toISOString());
+        eventsQuery = eventsQuery.gt("timestamp", new Date(config.afterTimestamp).toISOString());
       }
       if (config?.numRecentEvents) {
-        query = query.limit(config.numRecentEvents);
+        eventsQuery = eventsQuery.limit(config.numRecentEvents);
       }
 
-      const { data: eventRows, error: eErr } = await query;
+      // Fetch session metadata and events in parallel (1 RTT instead of 2)
+      const [{ data: sessionData, error: sErr }, { data: eventRows, error: eErr }] =
+        await Promise.all([
+          this.supabase.from("sessions").select("*").eq("id", sessionId).maybeSingle(),
+          eventsQuery,
+        ]);
+
+      if (sErr || !sessionData) {
+        return undefined;
+      }
+
+      // Verify ownership before returning any events
+      if (userId) {
+        const allowedIds = userId
+          .split(",")
+          .map((u) => u.trim().toLowerCase())
+          .filter(Boolean);
+        const recordUserId = (sessionData.user_id || "").toLowerCase();
+        if (allowedIds.length > 0 && !allowedIds.includes(recordUserId)) {
+          return undefined;
+        }
+      }
+
+      this.knownSessionIds.add(sessionData.id);
+
       if (eErr) {
         console.error("[SupabaseSessionService] Error fetching events:", eErr);
       }
 
-      const events: Event[] = (eventRows || []).map((row: any) => {
+      const adkEvents: Event[] = [];
+      const rawEvents: any[] = [];
+
+      for (const row of eventRows || []) {
         const raw = row.event_data || {};
+        const tsMs = row.timestamp ? new Date(row.timestamp).getTime() : Date.now();
+        const invId = row.invocation_id || raw.invocationId;
+
+        if (isTraceEvent(raw)) {
+          rawEvents.push({
+            ...raw,
+            id: row.id || raw.id,
+            invocationId: invId,
+            timestamp: typeof raw.timestamp === "number" ? raw.timestamp : tsMs,
+          });
+          continue;
+        }
+
         const evt = normalizeEventForADK(raw);
-        return {
+        const hydratedEvent: Event = {
           id: row.id || evt.id,
-          invocationId: row.invocation_id || evt.invocationId,
-          timestamp: row.timestamp ? new Date(row.timestamp).getTime() : Date.now(),
+          invocationId: invId,
+          timestamp: tsMs,
           ...evt,
         };
-      });
+        adkEvents.push(hydratedEvent);
+        rawEvents.push(hydratedEvent);
+      }
 
       const updateTimeMs = sessionData.update_time
         ? new Date(sessionData.update_time).getTime()
         : Date.now();
 
-      return createSession({
+      const session = createSession({
         id: sessionData.id,
         appName: sessionData.app_name || appName || "MapsenseADK",
         userId: sessionData.user_id || userId || "",
         state: sessionData.state || {},
-        events,
+        events: adkEvents,
         lastUpdateTime: updateTimeMs,
       });
+
+      return { session, rawEvents };
     } catch (err) {
-      console.error("[SupabaseSessionService] getSession exception:", err);
+      console.error("[SupabaseSessionService] getSessionWithRawEvents exception:", err);
       return undefined;
     }
+  }
+
+  async getSession(request: GetSessionRequest): Promise<Session | undefined> {
+    const res = await this.getSessionWithRawEvents(request);
+    return res?.session;
   }
 
   async listSessions({
@@ -251,16 +320,23 @@ export class SupabaseSessionService extends BaseSessionService {
     order = "desc",
   }: ListSessionsRequest): Promise<ListSessionsResponse> {
     try {
+      const useExactCount = limit !== undefined;
       let query = this.supabase
         .from("sessions")
-        .select("*", { count: "exact" });
+        .select(
+          "id, app_name, user_id, state, update_time",
+          useExactCount ? { count: "exact" } : undefined,
+        );
 
       if (appName) {
         query = query.eq("app_name", appName);
       }
 
       if (userId) {
-        const ids = userId.split(",").map((u) => u.trim()).filter(Boolean);
+        const ids = userId
+          .split(",")
+          .map((u) => u.trim())
+          .filter(Boolean);
         if (ids.length > 1) {
           query = query.or(ids.map((id) => `user_id.eq.${id}`).join(","));
         } else if (ids.length === 1) {
@@ -300,10 +376,8 @@ export class SupabaseSessionService extends BaseSessionService {
           userId: s.user_id,
           state: s.state || {},
           events: [],
-          lastUpdateTime: s.update_time
-            ? new Date(s.update_time).getTime()
-            : Date.now(),
-        })
+          lastUpdateTime: s.update_time ? new Date(s.update_time).getTime() : Date.now(),
+        }),
       );
 
       return {
@@ -327,106 +401,398 @@ export class SupabaseSessionService extends BaseSessionService {
 
   async deleteSession({
     sessionId,
-  }: DeleteSessionRequest): Promise<void> {
+    skipLayers = false,
+  }: ExtendedDeleteSessionRequest): Promise<void> {
     this.knownSessionIds.delete(sessionId);
     try {
-      // 1. Delete events
-      await this.supabase.from("events").delete().eq("session_id", sessionId);
-      // 2. Delete session
-      await this.supabase.from("sessions").delete().eq("id", sessionId);
-      // 3. Delete session_layers
-      await this.supabase.from("session_layers").delete().eq("session_id", sessionId);
+      const ops: PromiseLike<any>[] = [
+        this.supabase.from("events").delete().eq("session_id", sessionId),
+        this.supabase.from("sessions").delete().eq("id", sessionId),
+      ];
+      if (!skipLayers) {
+        ops.push(this.supabase.from("session_layers").delete().eq("session_id", sessionId));
+      }
+      await Promise.all(ops);
     } catch (err) {
       console.error("[SupabaseSessionService] deleteSession exception:", err);
     }
   }
 
-  async appendEvent({
-    session,
-    event,
-  }: AppendEventRequest): Promise<Event> {
-    // Maintain ADK in-memory state on the session object
-    await super.appendEvent({ session, event });
-
+  async deleteAllSessionsForUser(userIds: string[], skipLayers = false): Promise<void> {
+    const cleanIds = userIds.map((id) => id.trim()).filter(Boolean);
+    if (cleanIds.length === 0) return;
+    this.knownSessionIds.clear();
     try {
-      const eventId = event.id || crypto.randomUUID().slice(0, 8);
-      const invocationId = (event as any).invocationId || crypto.randomUUID();
-      const eventTimestamp = event.timestamp
-        ? new Date(event.timestamp).toISOString()
-        : new Date().toISOString();
-
-      // Ensure session exists in Supabase only when not already verified in this runtime instance
-      if (!this.knownSessionIds.has(session.id)) {
-        const { data: existingSession } = await this.supabase
-          .from("sessions")
-          .select("id")
-          .eq("id", session.id)
-          .maybeSingle();
-
-        if (!existingSession) {
-          await this.supabase.from("sessions").insert({
-            id: session.id,
-            app_name: session.appName || "MapsenseADK",
-            user_id: session.userId,
-            state: session.state || {},
-            create_time: eventTimestamp,
-            update_time: eventTimestamp,
-          });
-        }
-        this.knownSessionIds.add(session.id);
+      const ops: PromiseLike<any>[] = [
+        this.supabase.from("events").delete().in("user_id", cleanIds),
+        this.supabase.from("sessions").delete().in("user_id", cleanIds),
+      ];
+      if (!skipLayers) {
+        ops.push(this.supabase.from("session_layers").delete().in("user_id", cleanIds));
       }
+      await Promise.all(ops);
+    } catch (err) {
+      console.error("[SupabaseSessionService] deleteAllSessionsForUser exception:", err);
+    }
+  }
 
-      const normalizedEvent = normalizeEventForADK(event);
-      const eventRow = {
-        id: eventId,
+  private async ensureSessionRecord(session: Session, fallbackTimestamp: string): Promise<void> {
+    if (this.knownSessionIds.has(session.id)) return;
+
+    const { data: existingSession } = await this.supabase
+      .from("sessions")
+      .select("id")
+      .eq("id", session.id)
+      .maybeSingle();
+
+    if (!existingSession) {
+      const { error } = await this.supabase.from("sessions").insert({
+        id: session.id,
         app_name: session.appName || "MapsenseADK",
         user_id: session.userId,
-        session_id: session.id,
-        invocation_id: invocationId,
-        timestamp: eventTimestamp,
-        event_data: normalizedEvent,
-      };
+        state: session.state || {},
+        create_time: fallbackTimestamp,
+        update_time: fallbackTimestamp,
+      });
+      if (error && error.code !== "23505") {
+        console.error("[SupabaseSessionService] Error ensuring session in Supabase:", error);
+      }
+    }
+    this.knownSessionIds.add(session.id);
+  }
 
-      // Persist event row and update session timestamp/state in parallel to cut per-event HTTP latency
-      const [{ error: initialEvtErr }, { error: sUpdateErr }] = await Promise.all([
-        this.supabase.from("events").insert(eventRow),
-        this.supabase
-          .from("sessions")
-          .update({
-            state: session.state || {},
-            update_time: eventTimestamp,
-          })
-          .eq("id", session.id),
+  private buildEventRow(session: Session, event: Event | StoredTraceEventRecord) {
+    const eventId = event.id || crypto.randomUUID().slice(0, 12);
+    const invocationId = (event as any).invocationId || crypto.randomUUID();
+    const eventTimestamp = event.timestamp
+      ? new Date(event.timestamp).toISOString()
+      : new Date().toISOString();
+
+    const normalizedEvent = isTraceEvent(event) ? event : normalizeEventForADK(event);
+
+    return {
+      id: eventId,
+      app_name: session.appName || "MapsenseADK",
+      user_id: session.userId,
+      session_id: session.id,
+      invocation_id: invocationId,
+      timestamp: eventTimestamp,
+      event_data: normalizedEvent,
+    };
+  }
+
+  /**
+   * Persists multiple ADK and/or trace events for a session in a single batch HTTP call,
+   * coalescing the `sessions.update_time` / `state` update into at most one call.
+   */
+  async appendEventsBatch({
+    session,
+    events,
+    updateSession = true,
+    updateState = true,
+  }: {
+    session: Session;
+    events: Array<Event | StoredTraceEventRecord>;
+    updateSession?: boolean;
+    updateState?: boolean;
+  }): Promise<void> {
+    if (!events || events.length === 0) return;
+
+    try {
+      const rows = events.map((evt) => this.buildEventRow(session, evt));
+      const latestTimestamp = rows[rows.length - 1].timestamp;
+
+      await this.ensureSessionRecord(session, rows[0].timestamp);
+
+      const sessionPatch: Record<string, any> = { update_time: latestTimestamp };
+      if (updateState) {
+        sessionPatch.state = session.state || {};
+      }
+
+      const [insertRes, sessionUpdateRes] = await Promise.all([
+        this.supabase.from("events").insert(rows),
+        updateSession
+          ? this.supabase.from("sessions").update(sessionPatch).eq("id", session.id)
+          : Promise.resolve({ error: null }),
       ]);
 
-      let evtErr = initialEvtErr;
+      let evtErr = insertRes.error;
       if (evtErr && evtErr.code === "23503") {
-        // Session was externally deleted; recreate once and retry event insert
+        // Session was externally deleted; recreate once and retry batch insert
         this.knownSessionIds.delete(session.id);
         await this.supabase.from("sessions").insert({
           id: session.id,
           app_name: session.appName || "MapsenseADK",
           user_id: session.userId,
           state: session.state || {},
-          create_time: eventTimestamp,
-          update_time: eventTimestamp,
+          create_time: rows[0].timestamp,
+          update_time: latestTimestamp,
         });
         this.knownSessionIds.add(session.id);
-        const retryRes = await this.supabase.from("events").insert(eventRow);
+        const retryRes = await this.supabase.from("events").insert(rows);
         evtErr = retryRes.error;
       }
 
-      if (evtErr) {
-        console.error("[SupabaseSessionService] Error persisting event to Supabase:", evtErr);
+      if (evtErr && evtErr.code === "23505" && rows.length > 1) {
+        // Fallback: insert rows individually so one duplicate id does not drop the batch
+        for (const row of rows) {
+          const singleRes = await this.supabase.from("events").insert(row);
+          if (singleRes.error && singleRes.error.code !== "23505") {
+            console.error("[SupabaseSessionService] Fallback single insert failed:", singleRes.error);
+          }
+        }
+        evtErr = null;
       }
 
-      if (sUpdateErr) {
-        console.error("[SupabaseSessionService] Error updating session state in Supabase:", sUpdateErr);
+      if (evtErr) {
+        console.error("[SupabaseSessionService] Error batch-persisting events:", evtErr);
+      }
+      if (sessionUpdateRes?.error) {
+        console.error(
+          "[SupabaseSessionService] Error updating session state in batch:",
+          sessionUpdateRes.error,
+        );
       }
     } catch (err) {
-      console.error("[SupabaseSessionService] appendEvent exception:", err);
+      console.error("[SupabaseSessionService] appendEventsBatch exception:", err);
+    }
+  }
+
+  async appendEvent({ session, event }: AppendEventRequest): Promise<Event> {
+    // Maintain ADK in-memory state on the session object
+    await super.appendEvent({ session, event });
+    await this.appendEventsBatch({ session, events: [event] });
+    return event;
+  }
+
+  /**
+   * Lightweight ownership check + single-batch insert for client-side
+   * map actions and client-side failure traces (avoids loading full session history).
+   */
+  async persistClientTraceBatch({
+    sessionId,
+    appName = "MapsenseADK",
+    userId,
+    allowedUserIds,
+    events,
+    fallbackTitle,
+    checkExistingInvocationUserEvent = false,
+  }: {
+    sessionId: string;
+    appName?: string;
+    userId: string;
+    allowedUserIds: string[];
+    events: Array<Event | StoredTraceEventRecord>;
+    fallbackTitle?: string;
+    checkExistingInvocationUserEvent?: boolean;
+  }): Promise<{ ok: boolean; status: number; error?: string }> {
+    if (!events || events.length === 0) {
+      return { ok: true, status: 200 };
+    }
+
+    const { data: sessionRow, error: sErr } = await this.supabase
+      .from("sessions")
+      .select("id, user_id, state")
+      .eq("id", sessionId)
+      .maybeSingle();
+
+    if (sErr) {
+      console.error("[SupabaseSessionService] Session lookup failed in persistClientTraceBatch:", sErr);
+    }
+
+    let ownerUserId = userId;
+    let sessionState = sessionRow?.state || {};
+
+    if (sessionRow) {
+      const normalizedAllowed = allowedUserIds.map((u) => u.trim().toLowerCase()).filter(Boolean);
+      const recordOwner = (sessionRow.user_id || "").trim().toLowerCase();
+      if (normalizedAllowed.length > 0 && recordOwner && !normalizedAllowed.includes(recordOwner)) {
+        return { ok: false, status: 403, error: "Forbidden" };
+      }
+      ownerUserId = sessionRow.user_id || userId;
+      this.knownSessionIds.add(sessionId);
+    } else {
+      const nowIso = new Date().toISOString();
+      sessionState = fallbackTitle ? { title: fallbackTitle } : {};
+      const { error: createErr } = await this.supabase.from("sessions").insert({
+        id: sessionId,
+        app_name: appName,
+        user_id: ownerUserId,
+        state: sessionState,
+        create_time: nowIso,
+        update_time: nowIso,
+      });
+      if (createErr && createErr.code !== "23505") {
+        console.error("[SupabaseSessionService] Failed creating session for client trace:", createErr);
+      }
+      this.knownSessionIds.add(sessionId);
+    }
+
+    let eventsToInsert = events;
+    if (checkExistingInvocationUserEvent && sessionRow) {
+      const userEvt = events.find((e) => (e as any).author === "user") as Event | undefined;
+      if (userEvt?.invocationId) {
+        const { data: existingInvRows } = await this.supabase
+          .from("events")
+          .select("id")
+          .eq("session_id", sessionId)
+          .eq("invocation_id", userEvt.invocationId)
+          .limit(1);
+
+        if (existingInvRows && existingInvRows.length > 0) {
+          eventsToInsert = events.filter((e) => e !== userEvt);
+        }
+      }
+    }
+
+    if (eventsToInsert.length === 0) {
+      return { ok: true, status: 200 };
+    }
+
+    const sessionStub = createSession({
+      id: sessionId,
+      appName,
+      userId: ownerUserId,
+      state: sessionState,
+      events: [],
+      lastUpdateTime: Date.now(),
+    });
+
+    await this.appendEventsBatch({
+      session: sessionStub,
+      events: eventsToInsert,
+      updateSession: true,
+      updateState: false,
+    });
+
+    return { ok: true, status: 200 };
+  }
+}
+
+/**
+ * Per-request buffered wrapper around any ADK BaseSessionService.
+ *
+ * 1. Caches the loaded/created `Session` in request scope so ADK Runner (and retries)
+ *    never re-fetch `sessions` + `events` from Supabase multiple times in the same turn.
+ * 2. Queues `appendEvent()` calls and flushes them in a single `appendEventsBatch()`
+ *    at turn completion/failure (with an automatic safety flush every 12 events).
+ */
+export class TurnBufferedSessionService extends BaseSessionService {
+  private base: BaseSessionService;
+  private cachedSession: Session | undefined;
+  private pendingEvents: Array<Event | StoredTraceEventRecord> = [];
+  private hasStateDelta = false;
+  private flushInFlight: Promise<void> | null = null;
+  private readonly maxBufferSize: number;
+
+  constructor(base: BaseSessionService, maxBufferSize = 12) {
+    super();
+    this.base = base;
+    this.maxBufferSize = maxBufferSize;
+  }
+
+  async createSession(request: ExtendedCreateSessionRequest): Promise<Session> {
+    const baseAny = this.base as any;
+    const created =
+      typeof baseAny.createSession === "function"
+        ? await baseAny.createSession(request)
+        : await this.base.createSession(request);
+    this.cachedSession = created;
+    return created;
+  }
+
+  async getSession(request: GetSessionRequest): Promise<Session | undefined> {
+    if (this.cachedSession && this.cachedSession.id === request.sessionId) {
+      return this.cachedSession;
+    }
+    const loaded = await this.base.getSession(request);
+    if (loaded) {
+      this.cachedSession = loaded;
+    }
+    return loaded;
+  }
+
+  async listSessions(request: ListSessionsRequest): Promise<ListSessionsResponse> {
+    return this.base.listSessions(request);
+  }
+
+  async deleteSession(request: DeleteSessionRequest): Promise<void> {
+    if (this.cachedSession?.id === request.sessionId) {
+      this.cachedSession = undefined;
+      this.pendingEvents = [];
+    }
+    return this.base.deleteSession(request);
+  }
+
+  async appendEvent({ session, event }: AppendEventRequest): Promise<Event> {
+    if (event.partial) {
+      return event;
+    }
+
+    // Update ADK in-memory session state and events array immediately
+    await super.appendEvent({ session, event });
+    this.cachedSession = session;
+
+    if (event.actions?.stateDelta && Object.keys(event.actions.stateDelta).length > 0) {
+      this.hasStateDelta = true;
+    }
+
+    this.pendingEvents.push(event);
+
+    if (this.pendingEvents.length >= this.maxBufferSize) {
+      await this.flush(session);
     }
 
     return event;
   }
+
+  /**
+   * Queues a trace / failure-trace / map-actions event in the same turn batch
+   * WITHOUT adding it to `session.events` (keeps ADK LLM history clean).
+   */
+  enqueueTraceEvent(session: Session, traceEvent: StoredTraceEventRecord): void {
+    this.cachedSession = session;
+    this.pendingEvents.push(traceEvent);
+  }
+
+  async flush(explicitSession?: Session): Promise<void> {
+    if (this.flushInFlight) {
+      await this.flushInFlight;
+      if (this.pendingEvents.length === 0) return;
+    }
+
+    const session = explicitSession || this.cachedSession;
+    if (!session || this.pendingEvents.length === 0) return;
+
+    const batch = this.pendingEvents.splice(0, this.pendingEvents.length);
+    const shouldUpdateState = this.hasStateDelta;
+    this.hasStateDelta = false;
+
+    const runFlush = async () => {
+      const baseAny = this.base as any;
+      if (typeof baseAny.appendEventsBatch === "function") {
+        await baseAny.appendEventsBatch({
+          session,
+          events: batch,
+          updateSession: true,
+          updateState: shouldUpdateState,
+        });
+      } else {
+        for (const evt of batch) {
+          if (isTraceEvent(evt)) continue;
+          await this.base.appendEvent({ session, event: evt as Event });
+        }
+      }
+    };
+
+    this.flushInFlight = runFlush().finally(() => {
+      this.flushInFlight = null;
+    });
+
+    await this.flushInFlight;
+  }
+}
+
+export function createTurnSessionBuffer(base: BaseSessionService): TurnBufferedSessionService {
+  return new TurnBufferedSessionService(base);
 }

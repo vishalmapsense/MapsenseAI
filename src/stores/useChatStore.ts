@@ -9,24 +9,133 @@
 import { create } from "zustand";
 import { useModelSettingsStore } from "./useModelSettingsStore";
 import { useAuthStore } from "./useAuthStore";
-import { ChatMessage, QueryResultData } from "@/types/mcp.types";
+import {
+  AgentEventInfo,
+  AgentFailureTrace,
+  ChatMessage,
+  MapActionTrace,
+  QueryResultData,
+  TurnTraceStatus,
+} from "@/types/mcp.types";
 import { toast } from "sonner";
 import { useMapStore } from "./useMapStore";
-import { executeClientCommands } from "@/lib/mapExecutor";
+import { executeClientCommands, type CommandResult } from "@/lib/mapExecutor";
 import {
   fetchSessionLayers,
-  deleteAllLayers,
+  invalidateSessionLayerCache,
   setSessionLayersCache,
   hydrateStorageLayers,
 } from "@/services/layerSyncService";
-import { queryResultService } from "@/services/queryResultService";
-import { streamAdkChat } from "@/lib/adkStreamClient";
+import {
+  queryResultService,
+  invalidateQueryResultsCache,
+  setQueryResultsCache,
+} from "@/services/queryResultService";
+import { streamAdkChat, type AdkStreamError } from "@/lib/adkStreamClient";
 
 export interface ChatSession {
   id: string;
   title: string;
   messages: ChatMessage[];
   updatedAt: number;
+  hasLoadedHistory?: boolean;
+}
+
+let inFlightFetchSessions: Promise<void> | null = null;
+
+function buildMapActionTraces(results: CommandResult[]): MapActionTrace[] {
+  const now = Date.now();
+  return results.map((r) => ({
+    commandType: r.commandType || "UNKNOWN_COMMAND",
+    ...(r.label ? { label: r.label } : {}),
+    success: r.success,
+    code: r.code,
+    message: r.message,
+    ...(r.error ? { error: r.error } : {}),
+    ...(r.durationMs !== undefined ? { durationMs: r.durationMs } : {}),
+    ...(r.payloadSummary ? { payloadSummary: r.payloadSummary } : {}),
+    timestamp: now,
+  }));
+}
+
+async function persistTurnClientTrace(
+  sessionId: string | null,
+  payload: Record<string, any>,
+): Promise<void> {
+  if (!sessionId || sessionId.startsWith("shared-")) return;
+  try {
+    await fetch(`/api/adk-chat/sessions/${sessionId}/traces`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: true,
+    });
+  } catch (err) {
+    console.warn("[ChatStore] Failed to persist client trace/map actions (non-fatal):", err);
+  }
+}
+
+async function executeAndTrackMapCommands(
+  commandsToExecute: any[],
+  sessionId: string | null,
+): Promise<{
+  executionMessages: string[];
+  mapActions: MapActionTrace[];
+  mapErrors: AgentFailureTrace[];
+}> {
+  let executionMessages: string[] = [];
+  let mapActions: MapActionTrace[] = [];
+  const mapErrors: AgentFailureTrace[] = [];
+
+  try {
+    const results = await executeClientCommands(commandsToExecute, sessionId);
+    executionMessages = results.map((r) => (r.success ? `✅ ${r.message}` : `❌ ${r.message}`));
+    mapActions = buildMapActionTraces(results);
+    for (const r of results) {
+      if (!r.success) {
+        console.error("❌ [ChatStore] Map command failed:", r.message);
+        toast.error("Map Action", { description: r.message });
+        mapErrors.push({
+          id: `maperr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          agentName: "map_executor",
+          phase: "map_execution",
+          errorCode: r.code || "MAP_ACTION_FAILED",
+          message: r.error || r.message,
+          toolName: r.commandType,
+          toolArgsSummary: r.payloadSummary,
+          recoverable: false,
+          timestamp: Date.now(),
+        });
+      }
+    }
+  } catch (execErr: any) {
+    const errMsg = execErr?.message || "Failed to execute map command";
+    console.error("❌ [ChatStore] executeClientCommands threw:", execErr);
+    toast.error("Map Action", { description: errMsg });
+    executionMessages = [`❌ ${errMsg}`];
+    mapActions = [
+      {
+        commandType: commandsToExecute[0]?.type || "MAP_COMMAND",
+        success: false,
+        code: "ERROR",
+        message: errMsg,
+        error: errMsg,
+        timestamp: Date.now(),
+      },
+    ];
+    mapErrors.push({
+      id: `maperr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      agentName: "map_executor",
+      phase: "map_execution",
+      errorCode: "MAP_EXECUTOR_EXCEPTION",
+      message: errMsg,
+      stack: execErr?.stack ? String(execErr.stack).slice(0, 1000) : undefined,
+      recoverable: false,
+      timestamp: Date.now(),
+    });
+  }
+
+  return { executionMessages, mapActions, mapErrors };
 }
 
 const RECENT_SHARED_KEY = "mapsense_recent_shared_sessions";
@@ -533,6 +642,9 @@ export const useChatStore = create<ChatState>((set, get) => {
       console.log("💬 [ChatStore] Received finalData from server:", finalData);
 
       let executionMessages: string[] = [];
+      let mapActions: MapActionTrace[] = [];
+      let mapErrors: AgentFailureTrace[] = [];
+
       // Execute client tool commands directly (zoom, rotate, etc.) and collect validation results
       if (finalData.clientToolCommands && Array.isArray(finalData.clientToolCommands) && finalData.clientToolCommands.length > 0) {
         // INTERCEPT REQUEST_PERMISSION
@@ -548,27 +660,20 @@ export const useChatStore = create<ChatState>((set, get) => {
 
           if (commandsToExecute.length > 0) {
             console.log("🛠️ [ChatStore] Executing clientToolCommands:", commandsToExecute);
-            try {
-              const results = await executeClientCommands(commandsToExecute, get().activeSessionId);
-              executionMessages = results.map(r => r.success ? `✅ ${r.message}` : `❌ ${r.message}`);
-              for (const r of results) {
-                if (!r.success) {
-                  console.error("❌ [ChatStore] Map command failed:", r.message);
-                  toast.error("Map Action", { description: r.message });
-                }
-              }
-            } catch (execErr: any) {
-              const errMsg = execErr?.message || "Failed to execute map command";
-              console.error("❌ [ChatStore] executeClientCommands threw:", execErr);
-              toast.error("Map Action", { description: errMsg });
-              executionMessages = [`❌ ${errMsg}`];
-            }
+            const execRes = await executeAndTrackMapCommands(
+              commandsToExecute,
+              get().activeSessionId,
+            );
+            executionMessages = execRes.executionMessages;
+            mapActions = execRes.mapActions;
+            mapErrors = execRes.mapErrors;
           }
         }
       }
 
       // Use finalData text, but fall back to whatever was streamed during processing
-      const streamedContent = get().messages.find(m => m.id === loadingMessage.id)?.content || "";
+      const loadingSnapshot = get().messages.find(m => m.id === loadingMessage.id);
+      const streamedContent = loadingSnapshot?.content || "";
       let content = finalData.content?.text || streamedContent || "";
 
       // Surface agent errors in the chat bubble if AI returned no text
@@ -583,18 +688,48 @@ export const useChatStore = create<ChatState>((set, get) => {
         content = executionMessages.join("\n");
       }
 
+      const serverFailureTraces: AgentFailureTrace[] = Array.isArray(finalData.failureTraces)
+        ? finalData.failureTraces
+        : [];
+      const combinedErrors: AgentFailureTrace[] = [...serverFailureTraces, ...mapErrors];
+      const finalTraceStatus: TurnTraceStatus =
+        finalData.traceStatus === "error" || (mapErrors.length > 0 && !mapActions.some((a) => a.success) && !content.trim())
+          ? "error"
+          : finalData.traceStatus === "partial_failure" || mapErrors.length > 0
+            ? "partial_failure"
+            : "success";
+
       const assistantMessage: ChatMessage = {
         id: loadingMessage.id,
         role: "assistant",
         content: content || "*(Task completed)*",
         timestamp: Date.now(),
+        invocationId: finalData.invocationId,
         toolCalls: finalData.toolCalls,
-        agentEvents: get().messages.find(m => m.id === loadingMessage.id)?.agentEvents,
+        agentEvents: loadingSnapshot?.agentEvents,
         usage: finalData.usage,
         isLoading: false,
         executionMessages: executionMessages.length > 0 ? executionMessages : undefined,
+        mapActions: mapActions.length > 0 ? mapActions : undefined,
+        errors: combinedErrors.length > 0 ? combinedErrors : undefined,
+        traceStatus: finalTraceStatus,
+        durationMs: finalData.durationMs,
+        modelId: finalData.modelId || model.id,
         queryResults: finalData.queryResults || undefined,
       };
+
+      // Persist client-executed map actions (single batched call; 0 calls if no map actions ran)
+      if (mapActions.length > 0 || executionMessages.length > 0) {
+        void persistTurnClientTrace(get().activeSessionId, {
+          invocationId: finalData.invocationId,
+          clientRequestId: finalData.clientRequestId,
+          assistantMessageId: assistantMessage.id,
+          mapActions,
+          executionMessages,
+          modelId: finalData.modelId || model.id,
+          durationMs: finalData.durationMs,
+        });
+      }
 
       // Push query results to the panel (client-only, NOT persisted)
       if (finalData.queryResults && Array.isArray(finalData.queryResults) && finalData.queryResults.length > 0) {
@@ -620,6 +755,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         return { ...newState, ...syncSession(newState) };
       });
     } catch (error) {
+      const streamErr = error as AdkStreamError;
       const message = error instanceof Error ? error.message : "Failed to get response";
       
       // If it wasn't already caught by the API key check or response.ok check, show generic error toast
@@ -670,14 +806,58 @@ export const useChatStore = create<ChatState>((set, get) => {
         formattedMarkdown += message;
       }
 
+      const loadingSnapshot = get().messages.find((m) => m.id === loadingMessage.id);
+      const partialAgentEvents = loadingSnapshot?.agentEvents || [];
+      const clientFailure: AgentFailureTrace = {
+        id: `cfail_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        invocationId: streamErr?.invocationId,
+        agentName: "client",
+        phase: streamErr?.httpStatus ? "client_request" : "stream",
+        errorCode: streamErr?.httpStatus
+          ? `HTTP_${streamErr.httpStatus}`
+          : message.includes("API key missing")
+            ? "MISSING_API_KEY"
+            : "CLIENT_STREAM_ERROR",
+        message,
+        ...(streamErr?.httpStatus ? { httpStatus: streamErr.httpStatus } : {}),
+        recoverable: false,
+        timestamp: Date.now(),
+      };
+      const errorAgentEvent: AgentEventInfo = {
+        agentName: "client",
+        type: "error",
+        description: `❌ ${clientFailure.errorCode}: ${message.slice(0, 120)}`,
+        errorCode: clientFailure.errorCode,
+        errorMessage: message,
+        status: "error",
+        timestamp: clientFailure.timestamp,
+      };
+
       // Replace loading with error message
       const errorMessage: ChatMessage = {
         id: loadingMessage.id,
         role: "assistant",
         content: formattedMarkdown,
         timestamp: Date.now(),
+        invocationId: streamErr?.invocationId,
+        agentEvents: [...partialAgentEvents, errorAgentEvent],
+        errors: [clientFailure],
+        traceStatus: "error",
         isLoading: false,
       };
+
+      // Persist client failure trace only if server did not already save one
+      if (!streamErr?.traceSavedOnServer) {
+        void persistTurnClientTrace(get().activeSessionId, {
+          invocationId: streamErr?.invocationId,
+          clientRequestId: streamErr?.clientRequestId,
+          assistantMessageId: loadingMessage.id,
+          userMessage: { content: userMessage.content, timestamp: userMessage.timestamp },
+          assistantErrorContent: formattedMarkdown,
+          partialAgentEvents: [...partialAgentEvents, errorAgentEvent],
+          clientFailureTrace: clientFailure,
+        });
+      }
 
       set((state) => {
         const newState = {
@@ -755,7 +935,8 @@ export const useChatStore = create<ChatState>((set, get) => {
         id: generateId(),
         title: "New Chat",
         messages: [],
-        updatedAt: Date.now()
+        updatedAt: Date.now(),
+        hasLoadedHistory: true,
       };
       saveActiveSessionId(newSession.id);
       // Clear map when creating a new session
@@ -776,51 +957,57 @@ export const useChatStore = create<ChatState>((set, get) => {
   fetchSessions: async () => {
     const auth = useAuthStore.getState();
     if (!auth.user) return;
+    if (inFlightFetchSessions) return inFlightFetchSessions;
 
-    try {
-      const fetchPromise = fetch("/api/adk-chat/sessions").then(async res => {
+    inFlightFetchSessions = (async () => {
+      try {
+        const res = await fetch("/api/adk-chat/sessions");
         if (!res.ok) throw new Error("Failed to fetch sessions");
-        return res.json();
-      });
+        const data = await res.json();
 
-      const data = await fetchPromise;
-      if (data.sessions && Array.isArray(data.sessions)) {
-        set((state) => {
-          const mergedSessions: ChatSession[] = data.sessions.map((s: any) => {
-            const existing = state.sessions.find((es) => es.id === s.id);
-            return {
-              id: s.id,
-              title: s.title || `Chat ${s.id.slice(-6)}`,
-              messages: existing ? existing.messages : [],
-              updatedAt: s.updatedAt || Date.now(),
-            };
+        if (data.sessions && Array.isArray(data.sessions)) {
+          set((state) => {
+            const mergedSessions: ChatSession[] = data.sessions.map((s: any) => {
+              const existing = state.sessions.find((es) => es.id === s.id);
+              return {
+                id: s.id,
+                title: s.title || `Chat ${s.id.slice(-6)}`,
+                messages: existing ? existing.messages : [],
+                updatedAt: s.updatedAt || Date.now(),
+                hasLoadedHistory: existing ? existing.hasLoadedHistory : false,
+              };
+            });
+
+            // Merge in recently viewed shared sessions from local storage
+            const recentShared = getRecentSharedSessions();
+            // Filter out any shared sessions already in the list (just in case)
+            const newShared = recentShared.filter((rs) => !mergedSessions.find((ms) => ms.id === rs.id));
+
+            return { sessions: [...mergedSessions, ...newShared] };
           });
-          
-          // Merge in recently viewed shared sessions from local storage
-          const recentShared = getRecentSharedSessions();
-          // Filter out any shared sessions already in the list (just in case)
-          const newShared = recentShared.filter(rs => !mergedSessions.find(ms => ms.id === rs.id));
-          
-          return { sessions: [...mergedSessions, ...newShared] };
-        });
-        
-        // Auto-load saved active session (or latest session) on browser refresh unless viewing a share link
-        const hasShareParam =
-          typeof window !== "undefined" &&
-          Boolean(new URLSearchParams(window.location.search).get("shareId"));
-        const { activeSessionId, loadSessionHistory } = get();
-        if (!hasShareParam && !activeSessionId && data.sessions.length > 0) {
-          const savedId = getSavedActiveSessionId();
-          const targetSession =
-            (savedId && data.sessions.find((s: any) => s.id === savedId)) ||
-            data.sessions[0];
-          await loadSessionHistory(targetSession.id);
+
+          // Auto-load saved active session (or latest session) on browser refresh unless viewing a share link
+          const hasShareParam =
+            typeof window !== "undefined" &&
+            Boolean(new URLSearchParams(window.location.search).get("shareId"));
+          const { activeSessionId, loadSessionHistory } = get();
+          if (!hasShareParam && !activeSessionId && data.sessions.length > 0) {
+            const savedId = getSavedActiveSessionId();
+            const targetSession =
+              (savedId && data.sessions.find((s: any) => s.id === savedId)) ||
+              data.sessions[0];
+            await loadSessionHistory(targetSession.id);
+          }
         }
+      } catch (e) {
+        console.error("Failed to fetch ADK sessions:", e);
+        toast.error("Failed to fetch chat history");
+      } finally {
+        inFlightFetchSessions = null;
       }
-    } catch (e) {
-      console.error("Failed to fetch ADK sessions:", e);
-      toast.error("Failed to fetch chat history");
-    }
+    })();
+
+    return inFlightFetchSessions;
   },
 
   loadSessionHistory: async (sessionId: string) => {
@@ -835,9 +1022,12 @@ export const useChatStore = create<ChatState>((set, get) => {
     saveActiveSessionId(sessionId);
     const existingSession = state.sessions.find(s => s.id === sessionId);
     
-    // Serve messages from cache if already loaded, while ensuring layers + query results sync cleanly
-    if (existingSession && existingSession.messages && existingSession.messages.length > 0) {
-      console.log(`[ChatStore] ⚡ Serving chat from cache for session ${sessionId}`);
+    // Serve messages from cache if already loaded, while ensuring layers + query results sync cleanly from cache
+    if (
+      existingSession &&
+      (existingSession.hasLoadedHistory || (existingSession.messages && existingSession.messages.length > 0))
+    ) {
+      console.log(`[ChatStore] ⚡ Serving chat, traces & map actions from cache for session ${sessionId}`);
       set({ 
         isLoading: true, 
         activeSessionId: sessionId,
@@ -896,7 +1086,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       if (hasSessionOrLayers) {
         set((state) => {
           const updatedSessions = state.sessions.map((s) =>
-            s.id === sessionId ? { ...s, messages: loadedMessages } : s
+            s.id === sessionId ? { ...s, messages: loadedMessages, hasLoadedHistory: true } : s
           );
           return {
             activeSessionId: sessionId,
@@ -938,32 +1128,24 @@ export const useChatStore = create<ChatState>((set, get) => {
     const state = get();
     const existingSession = state.sessions.find(s => s.id === sessionId);
 
-    // Serve from cache if messages are already loaded
     if (existingSession && existingSession.messages && existingSession.messages.length > 0) {
       console.log(`[ChatStore] ⚡ Serving shared chat from cache for session ${sessionId}`);
-      
+      const cachedQueryResults = await queryResultService
+        .fetchResultsBySession("", sessionId)
+        .catch(() => []);
       const layers = await fetchSessionLayers(sessionId);
       useMapStore.getState().setMapFeatures(layers.length > 0 ? layers : []);
       if (layers.length > 0) useMapStore.getState().triggerZoomToFit();
-      
-      // We must re-fetch query results from the share API if they aren't cached in the state,
-      // but since we only cache messages, let's just make a quick fetch for the query results.
-      // Or simply set it to empty for now if we want to rely on the API for shared.
-      // Let's actually fetch the share API again to get the query results, since they aren't in existingSession!
-      const res = await fetch(`/api/adk-chat/share/${shareId}`);
-      const data = await res.json();
-      
-      set({ 
-        isLoading: true, 
+
+      set({
+        isLoading: false,
         activeSessionId: sessionId,
         messages: existingSession.messages,
         isChatOpen: true,
         isChatMinimized: false,
-        queryResultsPanel: data.queryResults || [],
-        isQueryPanelOpen: data.queryResults && data.queryResults.length > 0
+        queryResultsPanel: cachedQueryResults,
+        isQueryPanelOpen: cachedQueryResults.length > 0,
       });
-      
-      set({ isLoading: false });
       return;
     }
 
@@ -974,6 +1156,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       const data = await res.json();
       if (data.messages) {
         const sessionId = `shared-${shareId}`;
+        setQueryResultsCache(sessionId, data.queryResults || []);
 
         const sessionToSave = {
           id: sessionId,
@@ -1070,8 +1253,8 @@ export const useChatStore = create<ChatState>((set, get) => {
 
     try {
       const deletePromise = (async () => {
-        // Delete layers from Supabase first (cascade)
-        await deleteAllLayers(sessionId);
+        invalidateSessionLayerCache(sessionId);
+        invalidateQueryResultsCache(sessionId);
         const res = await fetch(`/api/adk-chat/sessions/${sessionId}`, { method: 'DELETE' });
         if (!res.ok) throw new Error("Failed to delete session");
       })();
@@ -1123,9 +1306,10 @@ export const useChatStore = create<ChatState>((set, get) => {
       const ownedSessions = get().sessions.filter(s => !s.id.startsWith("shared-"));
 
       const deletePromise = (async () => {
-        await Promise.all(
-          ownedSessions.map(s => deleteAllLayers(s.id).catch(() => {}))
-        );
+        for (const s of ownedSessions) {
+          invalidateSessionLayerCache(s.id);
+          invalidateQueryResultsCache(s.id);
+        }
         const res = await fetch(`/api/adk-chat/sessions/all`, { method: 'DELETE' });
         if (!res.ok) throw new Error("Failed to delete all sessions");
       })();
@@ -1447,16 +1631,15 @@ export const useChatStore = create<ChatState>((set, get) => {
 
       // Execute client commands if any
       let sqlExecutionMessages: string[] = [];
+      let sqlMapActions: MapActionTrace[] = [];
+      let sqlMapErrors: AgentFailureTrace[] = [];
       if (finalData.clientToolCommands?.length > 0) {
-        try {
-          const { executeClientCommands } = await import("@/lib/mapExecutor");
-          const cmds = finalData.clientToolCommands.filter((c: any) => c.type !== "REQUEST_PERMISSION");
-          if (cmds.length > 0) {
-            const results = await executeClientCommands(cmds, get().activeSessionId);
-            sqlExecutionMessages = results.map(r => r.success ? `✅ ${r.message}` : `❌ ${r.message}`);
-          }
-        } catch (execErr: any) {
-          sqlExecutionMessages = [`❌ ${execErr?.message || "Failed to execute map command"}`];
+        const cmds = finalData.clientToolCommands.filter((c: any) => c.type !== "REQUEST_PERMISSION");
+        if (cmds.length > 0) {
+          const execRes = await executeAndTrackMapCommands(cmds, get().activeSessionId);
+          sqlExecutionMessages = execRes.executionMessages;
+          sqlMapActions = execRes.mapActions;
+          sqlMapErrors = execRes.mapErrors;
         }
       }
 
@@ -1465,7 +1648,8 @@ export const useChatStore = create<ChatState>((set, get) => {
         get().addQueryResults(finalData.queryResults);
       }
 
-      const streamedContent = get().mapSqlChat.messages.find(m => m.id === loadingMessage.id)?.content || "";
+      const loadingSnapshot = get().mapSqlChat.messages.find(m => m.id === loadingMessage.id);
+      const streamedContent = loadingSnapshot?.content || "";
       let content = finalData.content?.text || streamedContent || "";
       if (!content.trim() && Array.isArray(finalData.errors) && finalData.errors.length > 0) {
         content = finalData.errors.map((e: any) => `⚠️ **${e.agent || "AI"}**: ${e.message || "Error"}`).join("\n");
@@ -1477,17 +1661,47 @@ export const useChatStore = create<ChatState>((set, get) => {
         content = "*(Task completed)*";
       }
 
+      const serverFailureTraces: AgentFailureTrace[] = Array.isArray(finalData.failureTraces)
+        ? finalData.failureTraces
+        : [];
+      const combinedSqlErrors: AgentFailureTrace[] = [...serverFailureTraces, ...sqlMapErrors];
+      const sqlTraceStatus: TurnTraceStatus =
+        finalData.traceStatus === "error" || (sqlMapErrors.length > 0 && !sqlMapActions.some((a) => a.success) && !content.trim())
+          ? "error"
+          : finalData.traceStatus === "partial_failure" || sqlMapErrors.length > 0
+            ? "partial_failure"
+            : "success";
+
       const assistantMessage: ChatMessage = {
         id: loadingMessage.id,
         role: "assistant",
         content,
         timestamp: Date.now(),
+        invocationId: finalData.invocationId,
         toolCalls: finalData.toolCalls,
-        agentEvents: get().mapSqlChat.messages.find(m => m.id === loadingMessage.id)?.agentEvents,
+        agentEvents: loadingSnapshot?.agentEvents,
         usage: finalData.usage,
         isLoading: false,
+        executionMessages: sqlExecutionMessages.length > 0 ? sqlExecutionMessages : undefined,
+        mapActions: sqlMapActions.length > 0 ? sqlMapActions : undefined,
+        errors: combinedSqlErrors.length > 0 ? combinedSqlErrors : undefined,
+        traceStatus: sqlTraceStatus,
+        durationMs: finalData.durationMs,
+        modelId: finalData.modelId || model.id,
         queryResults: finalData.queryResults || undefined,
       };
+
+      if (sqlMapActions.length > 0 || sqlExecutionMessages.length > 0) {
+        void persistTurnClientTrace(get().activeSessionId, {
+          invocationId: finalData.invocationId,
+          clientRequestId: finalData.clientRequestId,
+          assistantMessageId: assistantMessage.id,
+          mapActions: sqlMapActions,
+          executionMessages: sqlExecutionMessages,
+          modelId: finalData.modelId || model.id,
+          durationMs: finalData.durationMs,
+        });
+      }
 
       set((state) => ({
         mapSqlChat: {
@@ -1499,14 +1713,55 @@ export const useChatStore = create<ChatState>((set, get) => {
         },
       }));
     } catch (error) {
+      const streamErr = error as AdkStreamError;
       const message = error instanceof Error ? error.message : "Failed to get response";
       toast.error(message);
+
+      const loadingSnapshot = get().mapSqlChat.messages.find((m) => m.id === loadingMessage.id);
+      const partialAgentEvents = loadingSnapshot?.agentEvents || [];
+      const clientFailure: AgentFailureTrace = {
+        id: `cfail_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        invocationId: streamErr?.invocationId,
+        agentName: "client",
+        phase: streamErr?.httpStatus ? "client_request" : "stream",
+        errorCode: streamErr?.httpStatus ? `HTTP_${streamErr.httpStatus}` : "CLIENT_SQL_ERROR",
+        message,
+        ...(streamErr?.httpStatus ? { httpStatus: streamErr.httpStatus } : {}),
+        recoverable: false,
+        timestamp: Date.now(),
+      };
+      const errorAgentEvent: AgentEventInfo = {
+        agentName: "client",
+        type: "error",
+        description: `❌ ${clientFailure.errorCode}: ${message.slice(0, 120)}`,
+        errorCode: clientFailure.errorCode,
+        errorMessage: message,
+        status: "error",
+        timestamp: clientFailure.timestamp,
+      };
+      const errMarkdown = `### ⚠️ Error\n\n${message}`;
+
+      if (!streamErr?.traceSavedOnServer) {
+        void persistTurnClientTrace(get().activeSessionId, {
+          invocationId: streamErr?.invocationId,
+          clientRequestId: streamErr?.clientRequestId,
+          assistantMessageId: loadingMessage.id,
+          userMessage: { content: userMessage.content, timestamp: userMessage.timestamp },
+          assistantErrorContent: errMarkdown,
+          partialAgentEvents: [...partialAgentEvents, errorAgentEvent],
+          clientFailureTrace: clientFailure,
+        });
+      }
 
       const errorMessage: ChatMessage = {
         id: loadingMessage.id,
         role: "assistant",
-        content: `### ⚠️ Error\n\n${message}`,
+        content: errMarkdown,
         timestamp: Date.now(),
+        invocationId: streamErr?.invocationId,
+        agentEvents: [...partialAgentEvents, errorAgentEvent],
+        errors: [clientFailure],
+        traceStatus: "error",
         isLoading: false,
       };
 

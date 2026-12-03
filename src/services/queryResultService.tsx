@@ -7,6 +7,22 @@ import { enrichQueryResultWithSpatial } from "@/utils/spatialQueryHelper";
 
 export const TEN_MB_BYTES = 10 * 1024 * 1024; // 10 MB in bytes
 
+const queryResultCache: Record<string, QueryResultData[]> = {};
+
+export function invalidateQueryResultsCache(sessionId?: string) {
+  if (sessionId) {
+    delete queryResultCache[sessionId];
+  } else {
+    for (const key of Object.keys(queryResultCache)) {
+      delete queryResultCache[key];
+    }
+  }
+}
+
+export function setQueryResultsCache(sessionId: string, results: QueryResultData[]) {
+  queryResultCache[sessionId] = results;
+}
+
 /**
  * Calculate the exact UTF-8 byte size of a QueryResultData object.
  */
@@ -148,13 +164,27 @@ export const queryResultService = {
       throw error;
     }
 
+    if (sessionId && queryResultCache[sessionId]) {
+      queryResultCache[sessionId] = [
+        enriched,
+        ...queryResultCache[sessionId].filter((q) => q.queryId !== enriched.queryId),
+      ];
+    }
     return true;
   },
 
   /**
    * Fetch all query results for a specific session
    */
-  async fetchResultsBySession(userId: string, sessionId: string): Promise<QueryResultData[]> {
+  async fetchResultsBySession(
+    userId: string,
+    sessionId: string,
+    options?: { forceRefresh?: boolean }
+  ): Promise<QueryResultData[]> {
+    if (!options?.forceRefresh && queryResultCache[sessionId]) {
+      return queryResultCache[sessionId];
+    }
+
     const supabase = createClient();
 
     const { data, error } = await supabase
@@ -176,9 +206,12 @@ export const queryResultService = {
       return [];
     }
 
-    if (!data) return [];
+    if (!data) {
+      queryResultCache[sessionId] = [];
+      return [];
+    }
 
-    return data.map((row) => {
+    const hydrated = data.map((row) => {
       const baseResult: QueryResultData = {
         queryId: row.query_id,
         queryText: row.query_text,
@@ -195,12 +228,17 @@ export const queryResultService = {
       };
       return enrichQueryResultWithSpatial(baseResult);
     });
+    queryResultCache[sessionId] = hydrated;
+    return hydrated;
   },
 
   /**
    * Delete a query result from Supabase
    */
   async deleteResult(userId: string, queryId: string): Promise<void> {
+    for (const sid of Object.keys(queryResultCache)) {
+      queryResultCache[sid] = queryResultCache[sid].filter((q) => q.queryId !== queryId);
+    }
     const supabase = createClient();
 
     const { error } = await supabase
