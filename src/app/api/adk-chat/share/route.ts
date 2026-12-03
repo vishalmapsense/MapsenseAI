@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@/utils/supabase/server";
 import { cookies } from "next/headers";
 import { globalSessionService } from "../route";
+import { resolveRequestUserContext } from "@/utils/supabase/admin";
 
 export async function POST(req: NextRequest) {
   try {
@@ -12,15 +12,22 @@ export async function POST(req: NextRequest) {
     }
 
     const cookieStore = await cookies();
-    const supabase = createClient(cookieStore);
-    const { data: { user }, error: authError } = await supabase.auth.getUser();
+    const ctx = await resolveRequestUserContext(cookieStore);
 
-    if (authError || !user) {
+    if (!ctx) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const userIds = [user.email, user.id].filter(Boolean) as string[];
-    const userId = user.email || user.id;
+    if (ctx.isImpersonating) {
+      return NextResponse.json(
+        { error: "Account switch view is read-only. Exit view-as mode to create share links." },
+        { status: 403 }
+      );
+    }
+
+    const supabase = ctx.supabase;
+    const userIds = ctx.effectiveUserIds;
+    const userId = ctx.effectivePrimaryUserId;
 
     // Verify the session actually belongs to this user
     const session = await globalSessionService.getSession({
@@ -78,22 +85,19 @@ export async function POST(req: NextRequest) {
   }
 }
 
-export async function GET(req: NextRequest) {
+export async function GET() {
   try {
     const cookieStore = await cookies();
-    const supabase = createClient(cookieStore);
-    const { data: { user }, error: authError } = await supabase.auth.getUser();
+    const ctx = await resolveRequestUserContext(cookieStore);
 
-    if (authError || !user) {
+    if (!ctx) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const userId = user.email || user.id;
-
-    const { data: sharedSessions, error } = await supabase
+    const { data: sharedSessions, error } = await ctx.dbClient
       .from('shared_sessions')
       .select('*')
-      .eq('user_id', userId)
+      .in('user_id', ctx.effectiveUserIds)
       .order('created_at', { ascending: false });
 
     if (error) throw error;

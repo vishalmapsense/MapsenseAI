@@ -248,6 +248,7 @@ interface ChatState {
 
   permissionRequest: { title: string; message: string; options: string[]; for_tool?: string } | null;
   clearPermissionRequest: () => void;
+  reloadWorkspaceForAccountChange: () => Promise<void>;
 
   // DuckDB Query Results Panel (temporary, client-only — NOT persisted to Supabase)
   queryResultsPanel: QueryResultData[];
@@ -268,6 +269,15 @@ interface ChatState {
   openMapSqlChat: (coords: { x: number; y: number; lng: number; lat: number }) => void;
   closeMapSqlChat: () => void;
   sendMapSqlMessage: (text: string, additionalContext?: string) => Promise<void>;
+}
+
+function guardReadOnlyImpersonation(): boolean {
+  const auth = useAuthStore.getState();
+  if (!auth.isImpersonating) return false;
+  toast.info("Read-only view mode", {
+    description: `Viewing ${auth.actingAs?.fullName || "user"}'s account. Exit view-as mode to make changes.`,
+  });
+  return true;
 }
 
 function generateId(): string {
@@ -345,8 +355,8 @@ export const useChatStore = create<ChatState>((set, get) => {
     
     // Save to Supabase in background (only if <= 10MB; if > 10MB, queryResultService prompts user via toast)
     const { activeSessionId } = get();
-    const { user } = useAuthStore.getState();
-    if (user && activeSessionId && !activeSessionId.startsWith("shared-")) {
+    const { user, isImpersonating } = useAuthStore.getState();
+    if (user && !isImpersonating && activeSessionId && !activeSessionId.startsWith("shared-")) {
       const dbUserId = user.id;
       for (const result of results) {
         queryResultService
@@ -370,6 +380,7 @@ export const useChatStore = create<ChatState>((set, get) => {
   },
 
   removeQueryResult: async (queryId: string) => {
+    if (guardReadOnlyImpersonation()) return;
     const auth = useAuthStore.getState();
     const { activeSessionId } = get();
     
@@ -425,6 +436,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       auth.setAuthModalOpen(true);
       return;
     }
+    if (guardReadOnlyImpersonation()) return;
 
     const currentState = get();
     if (!text.trim() || currentState.isLoading) return;
@@ -874,6 +886,7 @@ export const useChatStore = create<ChatState>((set, get) => {
   },
 
   editAndResendMessage: async (messageId: string, newText: string) => {
+    if (guardReadOnlyImpersonation()) return;
     const state = get();
     if (state.isLoading || !newText.trim()) return;
 
@@ -929,6 +942,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       auth.setAuthModalOpen(true);
       return;
     }
+    if (guardReadOnlyImpersonation()) return;
 
     set((state) => {
       const newSession: ChatSession = {
@@ -954,6 +968,42 @@ export const useChatStore = create<ChatState>((set, get) => {
     });
   },
 
+  reloadWorkspaceForAccountChange: async () => {
+    inFlightFetchSessions = null;
+    invalidateSessionLayerCache();
+    invalidateQueryResultsCache();
+    saveActiveSessionId(null);
+
+    const mapStore = useMapStore.getState();
+    mapStore.clearFeatures();
+    mapStore.setHoverInfo(null);
+
+    set({
+      sessions: [],
+      activeSessionId: null,
+      messages: [],
+      isLoading: false,
+      error: null,
+      mySharedSessions: [],
+      selectedLayersForChat: [],
+      selectedFilesForChat: [],
+      permissionRequest: null,
+      queryResultsPanel: [],
+      isQueryPanelOpen: false,
+      mapSqlChat: {
+        isOpen: false,
+        messages: [],
+        isLoading: false,
+        clickCoords: null,
+      },
+    });
+
+    await Promise.all([
+      get().fetchSessions(),
+      get().fetchMySharedSessions(),
+    ]);
+  },
+
   fetchSessions: async () => {
     const auth = useAuthStore.getState();
     if (!auth.user) return;
@@ -961,11 +1011,14 @@ export const useChatStore = create<ChatState>((set, get) => {
 
     inFlightFetchSessions = (async () => {
       try {
-        const res = await fetch("/api/adk-chat/sessions");
+        const res = await fetch("/api/adk-chat/sessions", { cache: "no-store" });
         if (!res.ok) throw new Error("Failed to fetch sessions");
         const data = await res.json();
 
         if (data.sessions && Array.isArray(data.sessions)) {
+          const isImpersonating = Boolean(
+            data.isImpersonating || useAuthStore.getState().isImpersonating,
+          );
           set((state) => {
             const mergedSessions: ChatSession[] = data.sessions.map((s: any) => {
               const existing = state.sessions.find((es) => es.id === s.id);
@@ -978,7 +1031,10 @@ export const useChatStore = create<ChatState>((set, get) => {
               };
             });
 
-            // Merge in recently viewed shared sessions from local storage
+            // Merge in recently viewed shared sessions from local storage only for own account
+            if (isImpersonating) {
+              return { sessions: mergedSessions };
+            }
             const recentShared = getRecentSharedSessions();
             // Filter out any shared sessions already in the list (just in case)
             const newShared = recentShared.filter((rs) => !mergedSessions.find((ms) => ms.id === rs.id));
@@ -1059,7 +1115,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     set({ isLoading: true, activeSessionId: sessionId });
     try {
       const auth = useAuthStore.getState();
-      const dbUserId = auth.user?.id || "";
+      const dbUserId = auth.actingAs?.id || auth.user?.id || "";
 
       const [sessionData, layers, queryResults] = await Promise.all([
         fetch(`/api/adk-chat/sessions/${sessionId}`)
@@ -1245,6 +1301,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       auth.setAuthModalOpen(true);
       return;
     }
+    if (guardReadOnlyImpersonation()) return;
 
     if (sessionId.startsWith("shared-")) {
       toast.error("Shared sessions cannot be deleted.");
@@ -1299,6 +1356,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       auth.setAuthModalOpen(true);
       return;
     }
+    if (guardReadOnlyImpersonation()) return;
 
     try {
       // Delete layers for owned sessions first
@@ -1331,6 +1389,7 @@ export const useChatStore = create<ChatState>((set, get) => {
   },
 
   renameSession: async (sessionId: string, newTitle: string) => {
+    if (guardReadOnlyImpersonation()) return;
     if (sessionId.startsWith("shared-")) {
       toast.error("Shared sessions cannot be renamed.");
       return;
@@ -1408,6 +1467,7 @@ export const useChatStore = create<ChatState>((set, get) => {
   },
 
   toggleShareStatus: async (shareToken: string, isPublic: boolean) => {
+    if (guardReadOnlyImpersonation()) return;
     try {
       const res = await fetch(`/api/adk-chat/share/${shareToken}`, {
         method: "PATCH",
@@ -1427,6 +1487,7 @@ export const useChatStore = create<ChatState>((set, get) => {
   },
 
   shareSession: async (sessionId: string, title?: string) => {
+    if (guardReadOnlyImpersonation()) return null;
     try {
       const res = await fetch("/api/adk-chat/share", {
         method: "POST",
@@ -1446,6 +1507,7 @@ export const useChatStore = create<ChatState>((set, get) => {
   },
 
   deleteSharedSession: async (shareToken: string) => {
+    if (guardReadOnlyImpersonation()) return;
     try {
       const res = await fetch(`/api/adk-chat/share/${shareToken}`, {
         method: "DELETE",
@@ -1515,6 +1577,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       auth.setAuthModalOpen(true);
       return;
     }
+    if (guardReadOnlyImpersonation()) return;
 
     const currentState = get();
     if (!text.trim() || currentState.mapSqlChat.isLoading) return;

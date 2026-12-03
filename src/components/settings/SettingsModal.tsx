@@ -303,14 +303,13 @@ interface SettingsModalProps {
 type SettingsTab = "general" | "models" | "apikeys" | "theme" | "account" | "chat" | "cache";
 
 export function SettingsModal({ open, onClose }: SettingsModalProps) {
-  const [tab, setTab] = useState<SettingsTab>("models");
+  const { selectedModelId, setSelectedModel, settingsTab: tab, setSettingsTab: setTab } = useModelSettingsStore();
   const [chatSubTab, setChatSubTab] = useState<"menu" | "shared">("menu");
   const [isFetchingShares, setIsFetchingShares] = useState(false);
   const [filter, setFilter] = useState<"all" | "free" | "paid">("all");
   const [cachedShares, setCachedShares] = useState<ChatSession[]>([]);
-  const { selectedModelId, setSelectedModel } = useModelSettingsStore();
   const { layout, setLayout } = useSidebarStore();
-  const { user, accountProfile } = useAuthStore();
+  const { user, accountProfile, isImpersonating, actingAs } = useAuthStore();
   const { theme, setTheme } = useTheme();
   const { mySharedSessions, fetchMySharedSessions, toggleShareStatus, deleteSharedSession, sessions, clearSharedSessionCache } = useChatStore();
 
@@ -901,6 +900,11 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                             </div>
 
                             <div className="space-y-3">
+                              {isImpersonating && actingAs && (
+                                <div className="px-3 py-2 rounded-lg border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/70 dark:bg-indigo-500/10 text-[11px] text-indigo-700 dark:text-indigo-300">
+                                  Viewing <span className="font-semibold">{actingAs.fullName}</span>&apos;s shared chats in read-only mode.
+                                </div>
+                              )}
                               {isFetchingShares ? (
                                 <div className="text-center py-8 text-sm text-zinc-500 flex items-center justify-center gap-2">
                                   <div className="w-4 h-4 border-2 border-zinc-300 border-t-blue-500 rounded-full animate-spin" />
@@ -927,6 +931,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                                           {session.is_public ? "Public" : "Private"}
                                         </span>
                                         <button
+                                          disabled={isImpersonating}
                                           onClick={() => {
                                             toast.promise(
                                               toggleShareStatus(session.share_token, !session.is_public),
@@ -937,7 +942,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                                               }
                                             );
                                           }}
-                                          className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus:outline-none ${session.is_public ? "bg-green-500" : "bg-zinc-300 dark:bg-zinc-700"}`}
+                                          className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus:outline-none disabled:opacity-40 disabled:cursor-not-allowed ${session.is_public ? "bg-green-500" : "bg-zinc-300 dark:bg-zinc-700"}`}
                                         >
                                           <span
                                             className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${session.is_public ? "translate-x-5" : "translate-x-1"}`}
@@ -960,6 +965,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                                       </button>
 
                                       <button
+                                        disabled={isImpersonating}
                                         onClick={() => {
                                           toast.promise(
                                             deleteSharedSession(session.share_token),
@@ -970,8 +976,8 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                                             }
                                           );
                                         }}
-                                        className="p-1.5 text-zinc-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-md transition-colors"
-                                        title="Delete Link"
+                                        className="p-1.5 text-zinc-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-md transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                                        title={isImpersonating ? "Read-only in switched account view" : "Delete Link"}
                                       >
                                         <Trash2 className="w-4 h-4" />
                                       </button>

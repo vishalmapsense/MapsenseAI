@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
-import { createClient } from "@/utils/supabase/server";
 import {
+  ADMIN_SWITCH_COOKIE_NAME,
   createAdminClient,
   ensureBootstrapAdminMetadata,
   extractAvatarFromAuthUser,
@@ -10,6 +10,7 @@ import {
   isBootstrapAdminEmail,
   isUserAdmin,
   isUserSuspended,
+  resolveRequestUserContext,
   syncAuthUserToProfile,
 } from "@/utils/supabase/admin";
 import type { AccountMeResponse } from "@/types/account.types";
@@ -17,42 +18,46 @@ import type { AccountMeResponse } from "@/types/account.types";
 export async function GET() {
   try {
     const cookieStore = await cookies();
-    const supabase = createClient(cookieStore);
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser();
+    const ctx = await resolveRequestUserContext(cookieStore, {
+      includeActingAsProfile: true,
+    });
 
-    if (authError || !user) {
+    if (!ctx) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    let effectiveUser = user;
+    let effectiveActor = ctx.actor;
     const adminClient = createAdminClient();
 
     if (adminClient) {
       try {
-        effectiveUser = await ensureBootstrapAdminMetadata(adminClient, user);
-        await syncAuthUserToProfile(adminClient, effectiveUser);
+        effectiveActor = await ensureBootstrapAdminMetadata(adminClient, ctx.actor);
+        await syncAuthUserToProfile(adminClient, effectiveActor);
       } catch (syncErr) {
         console.warn("[Account Me] Non-fatal profile sync error:", syncErr);
       }
     }
 
-    const role = getUserRole(effectiveUser);
+    const role = getUserRole(effectiveActor);
     const response: AccountMeResponse = {
-      id: effectiveUser.id,
-      email: effectiveUser.email || "",
-      fullName: extractFullNameFromAuthUser(effectiveUser),
-      avatarUrl: extractAvatarFromAuthUser(effectiveUser),
+      id: effectiveActor.id,
+      email: effectiveActor.email || "",
+      fullName: extractFullNameFromAuthUser(effectiveActor),
+      avatarUrl: extractAvatarFromAuthUser(effectiveActor),
       role,
-      isAdmin: isUserAdmin(effectiveUser),
-      isBootstrapAdmin: isBootstrapAdminEmail(effectiveUser.email),
-      joinedAt: effectiveUser.created_at || new Date().toISOString(),
-      isSuspended: isUserSuspended(effectiveUser),
+      isAdmin: isUserAdmin(effectiveActor),
+      isBootstrapAdmin: isBootstrapAdminEmail(effectiveActor.email),
+      joinedAt: effectiveActor.created_at || new Date().toISOString(),
+      isSuspended: isUserSuspended(effectiveActor),
+      isImpersonating: ctx.isImpersonating,
+      actingAs: ctx.actingAs,
     };
 
-    return NextResponse.json(response);
+    const res = NextResponse.json(response);
+    if (ctx.clearStaleSwitchCookie) {
+      res.cookies.delete(ADMIN_SWITCH_COOKIE_NAME);
+    }
+    return res;
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : "Failed to load account";
     console.error("[Account Me Error]", error);

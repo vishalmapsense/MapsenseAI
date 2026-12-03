@@ -1,13 +1,14 @@
 "use client";
 
 import React, { useRef, useState, useCallback, useEffect } from "react";
-import { ArrowUp, Plus, Mic, ChevronUp, Check, X, Layers, FileCode, Settings } from "lucide-react";
+import { ArrowUp, Plus, Mic, ChevronUp, Check, X, Layers, FileCode, Settings, Eye, ArrowLeftRight } from "lucide-react";
 import { toast } from "sonner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useChatStore } from "@/stores/useChatStore";
 import { useMapStore } from "@/stores/useMapStore";
 import { useLocalFileStore } from "@/stores/useLocalFileStore";
+import { useAuthStore } from "@/stores/useAuthStore";
 import { Spinner } from "@/components/ui/spinner";
 import { useModelSettingsStore, ALL_MODELS } from "@/stores/useModelSettingsStore";
 import { motion, AnimatePresence } from "framer-motion";
@@ -136,6 +137,8 @@ export const ChatInput = ({ isSplit = false }: { isSplit?: boolean }) => {
     sendMessage, isLoading, selectedLayersForChat, addSelectedLayer, clearSelectedLayers,
     selectedFilesForChat, addSelectedFile, removeSelectedFile, clearSelectedFiles 
   } = useChatStore();
+  const { isImpersonating, actingAs, isSwitchingAccount, exitSwitchedAccount } = useAuthStore();
+  const { setSettingsOpen } = useModelSettingsStore();
   const [showPlusMenu, setShowPlusMenu] = useState(false);
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -359,6 +362,48 @@ export const ChatInput = ({ isSplit = false }: { isSplit?: boolean }) => {
   }, []);
 
   const canSubmit = value.trim().length > 0 && !isLoading;
+
+  if (isImpersonating && actingAs) {
+    return (
+      <div className="w-full z-20 pointer-events-none px-2 pb-2">
+        <div className="pointer-events-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 w-full rounded-[20px] bg-background/95 backdrop-blur-md border border-indigo-300/70 dark:border-indigo-500/40 shadow-md px-4 py-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-7 h-7 rounded-full bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-600 dark:text-indigo-300 shrink-0">
+              <Eye className="w-3.5 h-3.5" />
+            </div>
+            <div className="flex flex-col min-w-0">
+              <span className="text-xs font-semibold text-foreground truncate">
+                Viewing {actingAs.fullName}&apos;s account (Read-only)
+              </span>
+              <span className="text-[11px] text-muted-foreground truncate">
+                Inspecting chats, traces, map layers, and query results. Exit view-as mode to send messages.
+              </span>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={isSwitchingAccount}
+              onClick={() => setSettingsOpen(true, "account")}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-background hover:bg-muted text-xs font-medium text-foreground transition-colors cursor-pointer"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5" />
+              Switch User
+            </button>
+            <button
+              type="button"
+              disabled={isSwitchingAccount}
+              onClick={() => void exitSwitchedAccount()}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <X className="w-3.5 h-3.5" />
+              Exit View
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="w-full z-20 pointer-events-none px-2 pb-2">

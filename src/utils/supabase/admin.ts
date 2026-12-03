@@ -1,7 +1,18 @@
+import crypto from "node:crypto";
 import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
-import type { AccountRole, ManagedAccount } from "@/types/account.types";
+import type { cookies } from "next/headers";
+import { createClient as createServerCookieClient } from "@/utils/supabase/server";
+import type {
+  AccountRole,
+  ManagedAccount,
+  SwitchedAccountSummary,
+} from "@/types/account.types";
 
 const DEFAULT_ADMIN_EMAILS = ["vishal@mapsense.in"];
+export const ADMIN_SWITCH_COOKIE_NAME = "mapsense_admin_act_as";
+export const ADMIN_SWITCH_MAX_AGE_SECONDS = 60 * 60 * 12; // 12 hours
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let cachedAdminClient: SupabaseClient | null = null;
 let cachedAdminKey = "";
@@ -238,4 +249,278 @@ export async function syncAllAuthUsersToProfiles(
   }
 
   return { synced, tableMissing: false };
+}
+
+export function isValidUuid(id: string | undefined | null): id is string {
+  return typeof id === "string" && UUID_REGEX.test(id.trim());
+}
+
+export function mapAuthUserToSwitchedSummary(user: User): SwitchedAccountSummary {
+  const email = user.email || "";
+  return {
+    id: user.id,
+    email,
+    fullName: extractFullNameFromAuthUser(user),
+    avatarUrl: extractAvatarFromAuthUser(user),
+    role: getUserRole(user),
+    isBootstrapAdmin: isBootstrapAdminEmail(email),
+    joinedAt: user.created_at || new Date().toISOString(),
+    isSuspended: isUserSuspended(user),
+  };
+}
+
+export function mapProfileRowToSwitchedSummary(row: ProfileTableRow): SwitchedAccountSummary {
+  const mapped = mapProfileRowToManagedAccount(row);
+  return {
+    id: mapped.id,
+    email: mapped.email,
+    fullName: mapped.fullName,
+    avatarUrl: mapped.avatarUrl,
+    role: mapped.role,
+    isBootstrapAdmin: mapped.isBootstrapAdmin,
+    joinedAt: mapped.joinedAt,
+    isSuspended: mapped.isSuspended,
+  };
+}
+
+interface SwitchTokenPayload {
+  a: string; // real admin actor UUID
+  t: string; // target user UUID
+  te: string; // target user email (if any)
+  e: number; // expiration epoch ms
+}
+
+function getSwitchSigningSecret(): string {
+  const explicit = process.env.ADMIN_IMPERSONATION_SECRET?.trim();
+  if (explicit) return explicit;
+  const serviceRole = getServiceRoleKey();
+  if (serviceRole) return serviceRole;
+  // Dev fallback when service role key isn't present; admin JWT still verified on every request
+  return crypto
+    .createHash("sha256")
+    .update(
+      `mapsense-switch:${process.env.ADMIN_EMAILS || "vishal@mapsense.in"}:${process.env.NEXT_PUBLIC_SUPABASE_URL || ""}`,
+    )
+    .digest("hex");
+}
+
+function signSwitchPayload(encodedPayload: string): string {
+  return crypto
+    .createHmac("sha256", getSwitchSigningSecret())
+    .update(encodedPayload)
+    .digest("base64url");
+}
+
+export function createAccountSwitchToken({
+  actorId,
+  targetUserId,
+  targetEmail,
+  ttlSeconds = ADMIN_SWITCH_MAX_AGE_SECONDS,
+}: {
+  actorId: string;
+  targetUserId: string;
+  targetEmail?: string | null;
+  ttlSeconds?: number;
+}): string {
+  const payload: SwitchTokenPayload = {
+    a: actorId,
+    t: targetUserId,
+    te: (targetEmail || "").trim(),
+    e: Date.now() + ttlSeconds * 1000,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), "utf-8").toString("base64url");
+  const sig = signSwitchPayload(encoded);
+  return `${encoded}.${sig}`;
+}
+
+export function verifyAccountSwitchToken(
+  token: string | undefined | null,
+): { actorId: string; targetUserId: string; targetEmail: string; exp: number } | null {
+  if (!token || typeof token !== "string") return null;
+  const dotIdx = token.indexOf(".");
+  if (dotIdx <= 0 || dotIdx === token.length - 1) return null;
+
+  const encoded = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  if (!encoded || !sig) return null;
+
+  const expectedSig = signSwitchPayload(encoded);
+  const sigBuf = Buffer.from(sig, "utf-8");
+  const expectedBuf = Buffer.from(expectedSig, "utf-8");
+  if (
+    sigBuf.length !== expectedBuf.length ||
+    !crypto.timingSafeEqual(sigBuf, expectedBuf)
+  ) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encoded, "base64url").toString("utf-8"),
+    ) as Partial<SwitchTokenPayload>;
+    if (
+      !isValidUuid(parsed.a) ||
+      !isValidUuid(parsed.t) ||
+      typeof parsed.e !== "number" ||
+      parsed.e <= Date.now()
+    ) {
+      return null;
+    }
+    return {
+      actorId: parsed.a.trim(),
+      targetUserId: parsed.t.trim(),
+      targetEmail: typeof parsed.te === "string" ? parsed.te.trim() : "",
+      exp: parsed.e,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function getAccountSwitchCookieOptions(maxAge = ADMIN_SWITCH_MAX_AGE_SECONDS) {
+  return {
+    httpOnly: true,
+    sameSite: "lax" as const,
+    path: "/",
+    secure: process.env.NODE_ENV === "production",
+    maxAge,
+  };
+}
+
+export async function lookupSwitchedAccountSummary({
+  adminClient,
+  supabase,
+  targetUserId,
+}: {
+  adminClient: SupabaseClient | null;
+  supabase: ReturnType<typeof createServerCookieClient>;
+  targetUserId: string;
+}): Promise<SwitchedAccountSummary | null> {
+  if (!isValidUuid(targetUserId)) return null;
+
+  if (adminClient) {
+    const { data, error } = await adminClient.auth.admin.getUserById(targetUserId);
+    if (!error && data?.user) {
+      return mapAuthUserToSwitchedSummary(data.user);
+    }
+  }
+
+  // Fallback to user_profiles (admin RLS allows admin SELECT when table exists)
+  const reader = adminClient || supabase;
+  const { data: profileRow, error: profileErr } = await reader
+    .from("user_profiles")
+    .select("*")
+    .eq("id", targetUserId)
+    .maybeSingle();
+
+  if (!profileErr && profileRow) {
+    return mapProfileRowToSwitchedSummary(profileRow as ProfileTableRow);
+  }
+
+  return null;
+}
+
+export interface RequestUserContext {
+  supabase: ReturnType<typeof createServerCookieClient>;
+  /** Admin client when impersonating (bypasses RLS to inspect target user's data); otherwise actor's cookie client */
+  dbClient: SupabaseClient;
+  /** Admin client strictly when impersonation is active and service key is configured */
+  adminClientIfImpersonating: SupabaseClient | null;
+  actor: User;
+  isActorAdmin: boolean;
+  isImpersonating: boolean;
+  actingAs: SwitchedAccountSummary | null;
+  effectiveUserIds: string[];
+  effectivePrimaryUserId: string;
+  clearStaleSwitchCookie: boolean;
+}
+
+export async function resolveRequestUserContext(
+  cookieStore: Awaited<ReturnType<typeof cookies>>,
+  options?: { includeActingAsProfile?: boolean },
+): Promise<RequestUserContext | null> {
+  const supabase = createServerCookieClient(cookieStore);
+  const {
+    data: { user: actor },
+    error: authError,
+  } = await supabase.auth.getUser();
+
+  if (authError || !actor) {
+    return null;
+  }
+
+  const isActorAdmin = isUserAdmin(actor) && !isUserSuspended(actor);
+  const rawSwitchCookie = cookieStore.get(ADMIN_SWITCH_COOKIE_NAME)?.value;
+  let clearStaleSwitchCookie = false;
+
+  if (rawSwitchCookie) {
+    const verified = verifyAccountSwitchToken(rawSwitchCookie);
+    if (
+      verified &&
+      isActorAdmin &&
+      verified.actorId === actor.id &&
+      verified.targetUserId !== actor.id
+    ) {
+      const adminClient = createAdminClient();
+      let actingAs: SwitchedAccountSummary | null = null;
+
+      if (options?.includeActingAsProfile) {
+        actingAs = await lookupSwitchedAccountSummary({
+          adminClient,
+          supabase,
+          targetUserId: verified.targetUserId,
+        });
+        if (!actingAs) {
+          clearStaleSwitchCookie = true;
+        }
+      }
+
+      if (!clearStaleSwitchCookie) {
+        const effectiveEmail = actingAs?.email || verified.targetEmail;
+        const effectiveId = actingAs?.id || verified.targetUserId;
+        const effectiveUserIds = Array.from(
+          new Set(
+            [effectiveEmail, effectiveId].filter(
+              (v): v is string => typeof v === "string" && v.trim().length > 0,
+            ),
+          ),
+        );
+        return {
+          supabase,
+          dbClient: adminClient || supabase,
+          adminClientIfImpersonating: adminClient,
+          actor,
+          isActorAdmin: true,
+          isImpersonating: true,
+          actingAs,
+          effectiveUserIds,
+          effectivePrimaryUserId: effectiveEmail || effectiveId,
+          clearStaleSwitchCookie: false,
+        };
+      }
+    } else {
+      clearStaleSwitchCookie = true;
+    }
+  }
+
+  const actorIds = Array.from(
+    new Set(
+      [actor.email, actor.id].filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0,
+      ),
+    ),
+  );
+
+  return {
+    supabase,
+    dbClient: supabase,
+    adminClientIfImpersonating: null,
+    actor,
+    isActorAdmin,
+    isImpersonating: false,
+    actingAs: null,
+    effectiveUserIds: actorIds,
+    effectivePrimaryUserId: actor.email || actor.id,
+    clearStaleSwitchCookie,
+  };
 }

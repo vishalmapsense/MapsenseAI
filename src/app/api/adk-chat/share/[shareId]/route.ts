@@ -4,6 +4,7 @@ import { createClient } from "@/utils/supabase/server";
 import { cookies } from "next/headers";
 import { enrichQueryResultWithSpatial } from "@/utils/spatialQueryHelper";
 import { reconstructSessionHistory } from "@/lib/agentTraceUtils";
+import { resolveRequestUserContext } from "@/utils/supabase/admin";
 import type { QueryResultData } from "@/types/mcp.types";
 
 export async function GET(
@@ -167,14 +168,21 @@ export async function PATCH(
     const { is_public } = await req.json();
 
     const cookieStore = await cookies();
-    const supabase = createClient(cookieStore);
-    const { data: { user }, error: authError } = await supabase.auth.getUser();
+    const ctx = await resolveRequestUserContext(cookieStore);
 
-    if (authError || !user) {
+    if (!ctx) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const userId = user.email || user.id;
+    if (ctx.isImpersonating) {
+      return NextResponse.json(
+        { error: "Account switch view is read-only. Exit view-as mode to update share settings." },
+        { status: 403 }
+      );
+    }
+
+    const supabase = ctx.supabase;
+    const userId = ctx.effectivePrimaryUserId;
 
     // Verify ownership
     const { data: existingShare, error: fetchError } = await supabase
@@ -212,14 +220,21 @@ export async function DELETE(
   try {
     const { shareId } = await params;
     const cookieStore = await cookies();
-    const supabase = createClient(cookieStore);
-    const { data: { user }, error: authError } = await supabase.auth.getUser();
+    const ctx = await resolveRequestUserContext(cookieStore);
 
-    if (authError || !user) {
+    if (!ctx) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const userId = user.email || user.id;
+    if (ctx.isImpersonating) {
+      return NextResponse.json(
+        { error: "Account switch view is read-only. Exit view-as mode to delete share links." },
+        { status: 403 }
+      );
+    }
+
+    const supabase = ctx.supabase;
+    const userId = ctx.effectivePrimaryUserId;
 
     // Verify ownership and delete
     const { error: deleteError } = await supabase

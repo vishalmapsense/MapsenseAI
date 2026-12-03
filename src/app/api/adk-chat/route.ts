@@ -13,6 +13,7 @@ import {
 import { createUserContent, GoogleGenAI } from "@google/genai";
 import { cookies } from "next/headers";
 import { createClient } from "@/utils/supabase/server";
+import { resolveRequestUserContext } from "@/utils/supabase/admin";
 import { createADKAgent } from "@/agents/adkAgent";
 import type { SpatialDataBuffer } from "@/agents/utils/spatialDataInterceptor";
 import type { TabularDataBuffer } from "@/agents/utils/tabularDataInterceptor";
@@ -378,11 +379,18 @@ export async function POST(req: NextRequest) {
 
   let supabase: ReturnType<typeof createClient>;
   let user: { id: string; email?: string } | null = null;
+  let isImpersonating = false;
   try {
     const cookieStore = await cookies();
-    supabase = createClient(cookieStore);
-    const authRes = await supabase.auth.getUser();
-    user = authRes?.data?.user ?? null;
+    const ctx = await resolveRequestUserContext(cookieStore);
+    if (ctx) {
+      supabase = ctx.supabase;
+      user = ctx.actor;
+      isImpersonating = ctx.isImpersonating;
+    } else {
+      supabase = createClient(cookieStore);
+      user = null;
+    }
   } catch (authErr: any) {
     console.error("[ADK Chat Auth Error]", authErr);
     return new Response(
@@ -401,6 +409,18 @@ export async function POST(req: NextRequest) {
       status: 401,
       headers: { "Content-Type": "application/json" },
     });
+  }
+
+  if (isImpersonating) {
+    return new Response(
+      JSON.stringify({
+        error: "Account switch view is read-only. Exit view-as mode to send messages.",
+      }),
+      {
+        status: 403,
+        headers: { "Content-Type": "application/json" },
+      },
+    );
   }
 
   const userId = user.email || user.id;

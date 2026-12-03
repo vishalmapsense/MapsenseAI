@@ -1,5 +1,16 @@
 export type AccountRole = "admin" | "user";
 
+export interface SwitchedAccountSummary {
+  id: string;
+  email: string;
+  fullName: string;
+  avatarUrl: string | null;
+  role: AccountRole;
+  isBootstrapAdmin: boolean;
+  joinedAt: string;
+  isSuspended: boolean;
+}
+
 export interface AccountMeResponse {
   id: string;
   email: string;
@@ -10,6 +21,8 @@ export interface AccountMeResponse {
   isBootstrapAdmin: boolean;
   joinedAt: string;
   isSuspended: boolean;
+  isImpersonating?: boolean;
+  actingAs?: SwitchedAccountSummary | null;
 }
 
 export interface ManagedAccount {
