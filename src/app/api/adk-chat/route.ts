@@ -375,7 +375,7 @@ export async function POST(req: NextRequest) {
   const selectedModelId =
     typeof modelId === "string" && modelId.trim()
       ? modelId.trim()
-      : "gemini-3.5-flash";
+      : "gemini-3.5-flash-lite";
 
   let supabase: ReturnType<typeof createClient>;
   let user: { id: string; email?: string } | null = null;

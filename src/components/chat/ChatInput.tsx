@@ -10,7 +10,7 @@ import { useMapStore } from "@/stores/useMapStore";
 import { useLocalFileStore } from "@/stores/useLocalFileStore";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { Spinner } from "@/components/ui/spinner";
-import { useModelSettingsStore, ALL_MODELS } from "@/stores/useModelSettingsStore";
+import { useModelSettingsStore, ALL_MODELS, DEFAULT_MODEL_ID } from "@/stores/useModelSettingsStore";
 import { motion, AnimatePresence } from "framer-motion";
 
 const ModelSelector = () => {
@@ -36,7 +36,7 @@ const ModelSelector = () => {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  const defaultModel = ALL_MODELS.find(m => m.id === "gemini-3.5-flash") || ALL_MODELS[0];
+  const defaultModel = ALL_MODELS.find(m => m.id === DEFAULT_MODEL_ID) || ALL_MODELS[0];
   const activeModel = mounted ? (selectedModel || defaultModel) : defaultModel;
   const displayName = activeModel?.name || "Select Model";
   const hasKey = mounted ? (activeModel?.requiresApiKey ? !!getApiKeyForModel(activeModel) : true) : true;

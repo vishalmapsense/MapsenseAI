@@ -4,7 +4,7 @@ import React from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { X, Minimize2, Maximize2, PanelLeft, AppWindow, Ghost } from "lucide-react";
 import { useChatStore } from "@/stores/useChatStore";
-import { useModelSettingsStore, ALL_MODELS } from "@/stores/useModelSettingsStore";
+import { useModelSettingsStore, ALL_MODELS, DEFAULT_MODEL_ID } from "@/stores/useModelSettingsStore";
 import { useSidebarStore } from "@/stores/useSidebarStore";
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip";
 import { ChatMessageList } from "./ChatMessageList";
@@ -27,7 +27,7 @@ export const ChatOverlay = ({ isSplit = false }: { isSplit?: boolean }) => {
     }
   }, [isChatOpen, initUserLocation]);
 
-  const defaultModel = ALL_MODELS.find(m => m.id === "gemini-3.5-flash") || ALL_MODELS[0];
+  const defaultModel = ALL_MODELS.find(m => m.id === DEFAULT_MODEL_ID) || ALL_MODELS[0];
   const model = mounted ? (getSelectedModel() || defaultModel) : defaultModel;
   const aiName = model ? model.name.split(" ")[0] : "AI"; // e.g., "Gemini", "Llama", "GPT-4o"
 

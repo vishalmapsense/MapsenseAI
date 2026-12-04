@@ -51,3 +51,34 @@ export interface AdminAccountsResponse {
   setupRequired?: boolean;
   setupMessage?: string;
 }
+
+export interface DatabaseTableStat {
+  tableName: string;
+  totalBytes: number;
+  tableBytes: number;
+  indexBytes: number;
+  rowCount: number;
+}
+
+export interface StorageBucketStat {
+  bucketId: string;
+  fileCount: number;
+  bytes: number;
+}
+
+export interface AdminDatabaseStatsResponse {
+  success: boolean;
+  hasServiceRole: boolean;
+  hasStatsRpc: boolean;
+  isEstimate: boolean;
+  totalDatabaseBytes: number | null;
+  appTablesBytes: number;
+  authBytes: number | null;
+  storageMetaBytes: number | null;
+  storageBytes: number;
+  combinedBytes: number;
+  tables: DatabaseTableStat[];
+  storageBuckets: StorageBucketStat[];
+  measuredAt: string;
+  setupMessage?: string;
+}

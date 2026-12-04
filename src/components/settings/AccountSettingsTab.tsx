@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuthStore } from "@/stores/useAuthStore";
+import { AdminDatabaseStatsBadge } from "./AdminDatabaseStatsBadge";
 import type {
   AccountRole,
   AdminAccountsResponse,
@@ -398,15 +399,19 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
   return (
     <div className="flex flex-col gap-5">
       {/* Page Header */}
-      <div>
-        <h3 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">
-          Account
-        </h3>
-        <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-          {isAdmin
-            ? "Profile details and workspace user directory."
-            : "Your signed-in account and session details."}
-        </p>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">
+            Account
+          </h3>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+            {isAdmin
+              ? "Profile details and workspace user directory."
+              : "Your signed-in account and session details."}
+          </p>
+        </div>
+
+        {isAdmin && <AdminDatabaseStatsBadge />}
       </div>
 
       {/* Signed-in Profile Strip */}
