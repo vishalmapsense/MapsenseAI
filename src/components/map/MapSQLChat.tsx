@@ -5,6 +5,8 @@ import { motion, AnimatePresence } from "framer-motion";
 import { X, ArrowUp, Database, Loader2, Bot, Layers, Check, ChevronDown, GripVertical } from "lucide-react";
 import { useChatStore } from "@/stores/useChatStore";
 import { useMapStore } from "@/stores/useMapStore";
+import { useAuthStore } from "@/stores/useAuthStore";
+import { useModelSettingsStore } from "@/stores/useModelSettingsStore";
 import { sanitizeTableName, extractLayerTitle } from "@/stores/useDataReferenceStore";
 import { MarkdownRenderer } from "@/components/chat/MarkdownRenderer";
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip";
@@ -343,6 +345,24 @@ export const MapSQLChat = () => {
     }
     const trimmed = inputValue.trim();
     if (!trimmed || mapSqlChat.isLoading) return;
+
+    const authState = useAuthStore.getState();
+    if (!authState.user) {
+      authState.setAuthModalOpen(true);
+      return;
+    }
+    if (authState.isImpersonating) {
+      await sendMapSqlMessage(trimmed);
+      return;
+    }
+
+    const modelSettings = useModelSettingsStore.getState();
+    const activeModel = modelSettings.getSelectedModel();
+    if (activeModel?.requiresApiKey && !modelSettings.getApiKeyForModel(activeModel)) {
+      modelSettings.openApiKeySetup(activeModel.provider);
+      return;
+    }
+
     setInputValue("");
     if (inputRef.current) inputRef.current.style.height = "auto";
     setShowLayerMenu(false);

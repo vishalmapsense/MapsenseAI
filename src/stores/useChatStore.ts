@@ -446,6 +446,18 @@ export const useChatStore = create<ChatState>((set, get) => {
       return;
     }
 
+    const modelSettings = useModelSettingsStore.getState();
+    const precheckModel = modelSettings.getSelectedModel();
+    if (!precheckModel) {
+      toast.error("No model selected");
+      return;
+    }
+    const precheckApiKey = modelSettings.getApiKeyForModel(precheckModel);
+    if (precheckModel.requiresApiKey && !precheckApiKey) {
+      modelSettings.openApiKeySetup(precheckModel.provider);
+      return;
+    }
+
     // Ensure we have location before sending if possible (wait max 3 seconds)
     if (!currentState.userLocation) {
       await get().initUserLocation();
@@ -488,16 +500,14 @@ export const useChatStore = create<ChatState>((set, get) => {
     });
 
     try {
-      const { selectedModelId, getSelectedModel, getApiKeyForModel, setSettingsOpen } = useModelSettingsStore.getState();
+      const { getSelectedModel, getApiKeyForModel, openApiKeySetup } = useModelSettingsStore.getState();
       const model = getSelectedModel();
       if (!model) throw new Error("No model selected");
       
       const apiKey = getApiKeyForModel(model);
       if (model.requiresApiKey && !apiKey) {
-        setSettingsOpen(true);
-        const errorMsg = `API key missing for ${model.name}. Please enter your ${model.apiKeyLabel || "API key"} in Settings.`;
-        toast.warning(errorMsg);
-        throw new Error(errorMsg);
+        openApiKeySetup(model.provider);
+        return;
       }
 
       // Extract active layer summaries if map features are present and not already attached
@@ -1582,6 +1592,18 @@ export const useChatStore = create<ChatState>((set, get) => {
     const currentState = get();
     if (!text.trim() || currentState.mapSqlChat.isLoading) return;
 
+    const sqlModelSettings = useModelSettingsStore.getState();
+    const sqlModel = sqlModelSettings.getSelectedModel();
+    if (!sqlModel) {
+      toast.error("No model selected");
+      return;
+    }
+    const sqlApiKey = sqlModelSettings.getApiKeyForModel(sqlModel);
+    if (sqlModel.requiresApiKey && !sqlApiKey) {
+      sqlModelSettings.openApiKeySetup(sqlModel.provider);
+      return;
+    }
+
     // Ensure location
     if (!currentState.userLocation) {
       await get().initUserLocation();
@@ -1616,16 +1638,14 @@ export const useChatStore = create<ChatState>((set, get) => {
     }));
 
     try {
-      const { getSelectedModel, getApiKeyForModel, setSettingsOpen } = useModelSettingsStore.getState();
+      const { getSelectedModel, getApiKeyForModel, openApiKeySetup } = useModelSettingsStore.getState();
       const model = getSelectedModel();
       if (!model) throw new Error("No model selected");
 
       const apiKey = getApiKeyForModel(model);
       if (model.requiresApiKey && !apiKey) {
-        setSettingsOpen(true);
-        const errorMsg = `API key missing for ${model.name}. Please enter your ${model.apiKeyLabel || "API key"} in Settings.`;
-        toast.warning(errorMsg);
-        throw new Error(errorMsg);
+        openApiKeySetup(model.provider);
+        return;
       }
 
       const clickCoords = get().mapSqlChat.clickCoords;
