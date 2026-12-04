@@ -33,6 +33,8 @@ export interface AIModel {
   isDisabled?: boolean;
 }
 
+export const DEFAULT_MODEL_ID = "gemini-3.5-flash-lite";
+
 export const ALL_MODELS: AIModel[] = [
   // ── Google Gemini Models (Direct AI Studio Integration) ───────────
   {
@@ -247,7 +249,7 @@ interface ModelSettingsState {
 export const useModelSettingsStore = create<ModelSettingsState>()(
   persist(
     (set, get) => ({
-      selectedModelId: "gemini-3.5-flash", // Default: high-quota flash model
+      selectedModelId: DEFAULT_MODEL_ID, // Default: ultra-fast, high-quota flash-lite model
       apiKeys: {},
       ollamaBaseUrl: process.env.NEXT_PUBLIC_OLLAMA_BASE_URL || "http://localhost:11434",
       isSettingsOpen: false,
@@ -306,10 +308,11 @@ export const useModelSettingsStore = create<ModelSettingsState>()(
         // Automatically migrate away from 20 req/day limited gemini-2.5-flash
         const effectiveId =
           selectedModelId === "gemini-2.5-flash"
-            ? "gemini-3.5-flash"
+            ? DEFAULT_MODEL_ID
             : selectedModelId;
         return (
           ALL_MODELS.find((m) => m.id === effectiveId) ||
+          ALL_MODELS.find((m) => m.id === DEFAULT_MODEL_ID) ||
           ALL_MODELS[0]
         );
       },
@@ -321,6 +324,24 @@ export const useModelSettingsStore = create<ModelSettingsState>()(
     }),
     {
       name: "mapsense-model-settings",
+      version: 1,
+      migrate: (persistedState: unknown, version: number) => {
+        if (
+          version < 1 &&
+          persistedState &&
+          typeof persistedState === "object"
+        ) {
+          const state = persistedState as Partial<ModelSettingsState>;
+          if (
+            !state.selectedModelId ||
+            state.selectedModelId === "gemini-3.5-flash" ||
+            state.selectedModelId === "gemini-2.5-flash"
+          ) {
+            return { ...state, selectedModelId: DEFAULT_MODEL_ID };
+          }
+        }
+        return persistedState as ModelSettingsState;
+      },
       // Exclude ephemeral isSettingsOpen from persisted localStorage
       partialize: (state) => ({
         selectedModelId: state.selectedModelId,

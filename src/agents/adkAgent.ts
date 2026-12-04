@@ -1341,7 +1341,7 @@ export function createADKAgent(
     throw new Error("Missing API Key. Please provide an API key in Settings.");
   }
 
-  const selectedModel = (modelId && modelId.trim()) || "gemini-3.5-flash";
+  const selectedModel = (modelId && modelId.trim()) || "gemini-3.5-flash-lite";
   console.log(
     `🤖 [ADK Agent] Initializing with Model: "${selectedModel}", API Key provided (${effectiveApiKey.slice(0, 6)}...${effectiveApiKey.slice(-4)})`,
   );
