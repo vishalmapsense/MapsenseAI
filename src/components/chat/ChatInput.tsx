@@ -70,7 +70,7 @@ const ModelSelector = () => {
                 type="button"
                 onClick={() => {
                   setIsOpen(false);
-                  setSettingsOpen(true);
+                  setSettingsOpen(true, "apikeys");
                 }}
                 className="flex items-center gap-1 text-primary hover:underline text-[10px]"
               >
@@ -309,6 +309,23 @@ export const ChatInput = ({ isSplit = false }: { isSplit?: boolean }) => {
 
     const trimmed = value.trim();
     if (!trimmed || isLoading) return;
+
+    const authState = useAuthStore.getState();
+    if (!authState.user) {
+      authState.setAuthModalOpen(true);
+      return;
+    }
+    if (authState.isImpersonating) {
+      await sendMessage(trimmed);
+      return;
+    }
+
+    const modelSettings = useModelSettingsStore.getState();
+    const activeModel = modelSettings.getSelectedModel();
+    if (activeModel?.requiresApiKey && !modelSettings.getApiKeyForModel(activeModel)) {
+      modelSettings.openApiKeySetup(activeModel.provider);
+      return;
+    }
 
     setValue("");
     if (textareaRef.current) {

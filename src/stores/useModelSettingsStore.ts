@@ -228,12 +228,18 @@ interface ModelSettingsState {
   ollamaBaseUrl: string;
   isSettingsOpen: boolean;
   settingsTab: SettingsTab;
+  isApiKeyTourOpen: boolean;
+  apiKeyTourProvider: ModelProvider | null;
+  apiKeyTourStep: number;
 
   setSelectedModel: (id: string) => void;
   setApiKey: (provider: ModelProvider, key: string) => void;
   setOllamaBaseUrl: (url: string) => void;
   setSettingsTab: (tab: SettingsTab) => void;
   setSettingsOpen: (open: boolean, tab?: SettingsTab) => void;
+  openApiKeySetup: (provider?: ModelProvider) => void;
+  setApiKeyTourStep: (step: number) => void;
+  closeApiKeyTour: () => void;
   getSelectedModel: () => AIModel | undefined;
   getApiKeyForModel: (model: AIModel) => string;
 }
@@ -246,6 +252,9 @@ export const useModelSettingsStore = create<ModelSettingsState>()(
       ollamaBaseUrl: process.env.NEXT_PUBLIC_OLLAMA_BASE_URL || "http://localhost:11434",
       isSettingsOpen: false,
       settingsTab: "models",
+      isApiKeyTourOpen: false,
+      apiKeyTourProvider: null,
+      apiKeyTourStep: 0,
 
       setSelectedModel: (id) => set({ selectedModelId: id }),
 
@@ -256,13 +265,41 @@ export const useModelSettingsStore = create<ModelSettingsState>()(
 
       setOllamaBaseUrl: (url) => set({ ollamaBaseUrl: url }),
 
-      setSettingsTab: (settingsTab) => set({ settingsTab }),
+      setSettingsTab: (settingsTab) =>
+        set((state) => ({
+          settingsTab,
+          isApiKeyTourOpen: settingsTab === "apikeys" ? state.isApiKeyTourOpen : false,
+        })),
 
       setSettingsOpen: (open, tab) =>
         set((state) => ({
           isSettingsOpen: open,
           settingsTab: tab ?? state.settingsTab,
+          ...(open
+            ? {}
+            : { isApiKeyTourOpen: false, apiKeyTourProvider: null, apiKeyTourStep: 0 }),
         })),
+
+      openApiKeySetup: (provider) => {
+        const selected = get().getSelectedModel();
+        const targetProvider = provider || selected?.provider || "google";
+        set({
+          isSettingsOpen: true,
+          settingsTab: "apikeys",
+          isApiKeyTourOpen: true,
+          apiKeyTourProvider: targetProvider,
+          apiKeyTourStep: 0,
+        });
+      },
+
+      setApiKeyTourStep: (apiKeyTourStep) => set({ apiKeyTourStep }),
+
+      closeApiKeyTour: () =>
+        set({
+          isApiKeyTourOpen: false,
+          apiKeyTourProvider: null,
+          apiKeyTourStep: 0,
+        }),
 
       getSelectedModel: () => {
         const { selectedModelId } = get();

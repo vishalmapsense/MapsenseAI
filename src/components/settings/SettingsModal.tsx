@@ -39,6 +39,7 @@ import { Share2 } from "lucide-react";
 import { toast } from "sonner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AccountSettingsTab } from "./AccountSettingsTab";
+import { ApiKeyGuideTour } from "./ApiKeyGuideTour";
 
 // ─── Provider Icons ───────────────────────────────────────────
 
@@ -113,11 +114,15 @@ function ApiKeyInput({
   label,
   docUrl,
   disabled = false,
+  isTourTarget = false,
+  onGetKeyClick,
 }: {
   provider: ModelProvider;
   label: string;
   docUrl: string;
   disabled?: boolean;
+  isTourTarget?: boolean;
+  onGetKeyClick?: () => void;
 }) {
   const { apiKeys, setApiKey } = useModelSettingsStore();
   const [visible, setVisible] = useState(false);
@@ -147,7 +152,14 @@ function ApiKeyInput({
             rel={disabled ? undefined : "noopener noreferrer"}
             aria-disabled={disabled ? "true" : undefined}
             tabIndex={disabled ? -1 : undefined}
-            onClick={disabled ? (e) => e.preventDefault() : undefined}
+            data-tour={isTourTarget && !disabled ? "api-key-get-link" : undefined}
+            onClick={(e) => {
+              if (disabled) {
+                e.preventDefault();
+                return;
+              }
+              onGetKeyClick?.();
+            }}
             className={`flex items-center gap-1 text-[11px] transition-colors ${
               disabled
                 ? "text-zinc-400 dark:text-zinc-600 pointer-events-none"
@@ -158,7 +170,7 @@ function ApiKeyInput({
           </a>
         )}
       </div>
-      <div className="relative">
+      <div className="relative" data-tour={isTourTarget && !disabled ? "api-key-input" : undefined}>
         <input
           type={visible && !disabled ? "text" : "password"}
           value={value}
@@ -167,7 +179,7 @@ function ApiKeyInput({
           aria-disabled={disabled ? "true" : undefined}
           tabIndex={disabled ? -1 : undefined}
           onChange={(e) => handleSave(e.target.value)}
-          placeholder={disabled ? "Coming soon..." : "sk-..."}
+          placeholder={disabled ? "Coming soon..." : provider === "google" ? "AIza..." : "sk-..."}
           className={`w-full bg-white dark:bg-zinc-900/80 border border-zinc-200 dark:border-zinc-700/60 rounded-lg px-3 py-2 pr-20 text-sm text-zinc-900 dark:text-zinc-200 placeholder:text-zinc-400 dark:placeholder:text-zinc-600 transition-all ${
             disabled
               ? "cursor-not-allowed pointer-events-none opacity-60 bg-zinc-100 dark:bg-zinc-900/40"
@@ -303,7 +315,18 @@ interface SettingsModalProps {
 type SettingsTab = "general" | "models" | "apikeys" | "theme" | "account" | "chat" | "cache";
 
 export function SettingsModal({ open, onClose }: SettingsModalProps) {
-  const { selectedModelId, setSelectedModel, settingsTab: tab, setSettingsTab: setTab } = useModelSettingsStore();
+  const {
+    selectedModelId,
+    setSelectedModel,
+    settingsTab: tab,
+    setSettingsTab: setTab,
+    isApiKeyTourOpen,
+    apiKeyTourProvider,
+    apiKeyTourStep,
+    setApiKeyTourStep,
+    closeApiKeyTour,
+  } = useModelSettingsStore();
+  const tourProvider: ModelProvider = apiKeyTourProvider || "google";
   const [chatSubTab, setChatSubTab] = useState<"menu" | "shared">("menu");
   const [isFetchingShares, setIsFetchingShares] = useState(false);
   const [filter, setFilter] = useState<"all" | "free" | "paid">("all");
@@ -583,6 +606,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                                 ? "Google AI Studio"
                                 : provider.charAt(0).toUpperCase() + provider.slice(1);
 
+                            const isTourTarget = !isInactive && provider === tourProvider;
                             const cardContent = (
                               <>
                                 <div className="flex items-center gap-3 mb-4">
@@ -610,6 +634,16 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                                   label={sampleModel?.apiKeyLabel ?? `${provider} API Key`}
                                   docUrl={PROVIDER_API_KEY_URLS[provider]}
                                   disabled={isInactive}
+                                  isTourTarget={isTourTarget}
+                                  onGetKeyClick={
+                                    isTourTarget
+                                      ? () => {
+                                          if (isApiKeyTourOpen && apiKeyTourStep === 0) {
+                                            setApiKeyTourStep(1);
+                                          }
+                                        }
+                                      : undefined
+                                  }
                                 />
                               </>
                             );
@@ -618,6 +652,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                               return (
                                 <div
                                   key={provider}
+                                  data-tour={isTourTarget ? "api-key-provider-card" : undefined}
                                   className="p-4 rounded-xl border border-zinc-200 dark:border-zinc-800/60 bg-zinc-50/50 dark:bg-zinc-900/30"
                                 >
                                   {cardContent}
@@ -1013,6 +1048,17 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
               </div>
             </div>
           </motion.div>
+          <ApiKeyGuideTour
+            open={open && tab === "apikeys" && isApiKeyTourOpen}
+            provider={tourProvider}
+            stepIndex={apiKeyTourStep}
+            onStepChange={setApiKeyTourStep}
+            onSkip={closeApiKeyTour}
+            onFinishWithKey={() => {
+              closeApiKeyTour();
+              onClose();
+            }}
+          />
         </>
       )}
     </AnimatePresence>
