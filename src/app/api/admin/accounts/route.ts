@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { createClient } from "@/utils/supabase/server";
+import type { User } from "@supabase/supabase-js";
 import {
   createAdminClient,
+  getAllowedTargetIdsMapForViewers,
   isMissingProfilesTableError,
   isUserAdmin,
   mapAuthUserToManagedAccount,
@@ -11,6 +13,35 @@ import {
   type ProfileTableRow,
 } from "@/utils/supabase/admin";
 import type { AdminAccountsResponse, ManagedAccount } from "@/types/account.types";
+
+async function attachAllowedProfileIds({
+  accounts,
+  adminClient,
+  supabase,
+  authUsersById,
+}: {
+  accounts: ManagedAccount[];
+  adminClient: ReturnType<typeof createAdminClient>;
+  supabase: ReturnType<typeof createClient>;
+  authUsersById?: Map<string, User>;
+}): Promise<{ accounts: ManagedAccount[]; hasPermissionsTable: boolean }> {
+  if (accounts.length === 0) {
+    return { accounts, hasPermissionsTable: true };
+  }
+  const { map, hasPermissionsTable } = await getAllowedTargetIdsMapForViewers({
+    adminClient,
+    supabase,
+    viewerIds: accounts.map((a) => a.id),
+    authUsersById,
+  });
+  return {
+    accounts: accounts.map((acc) => ({
+      ...acc,
+      allowedProfileIds: map.get(acc.id.toLowerCase()) || [],
+    })),
+    hasPermissionsTable,
+  };
+}
 
 function sanitizeSearchTerm(raw: string): string {
   // Strip PostgREST filter punctuation to prevent filter syntax injection in `.or()`
@@ -87,7 +118,7 @@ export async function GET(req: NextRequest) {
     const rawPerPage = Number.parseInt(searchParams.get("perPage") || "8", 10);
     const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
     const perPage =
-      Number.isFinite(rawPerPage) && rawPerPage >= 1 && rawPerPage <= 50 ? rawPerPage : 8;
+      Number.isFinite(rawPerPage) && rawPerPage >= 1 && rawPerPage <= 100 ? rawPerPage : 8;
 
     const search = sanitizeSearchTerm(searchParams.get("search") || "");
     const roleFilter = searchParams.get("role") || "all";
@@ -153,9 +184,14 @@ export async function GET(req: NextRequest) {
             data = clamped.data;
           }
 
-          const accounts = ((data || []) as ProfileTableRow[]).map(
+          const baseAccounts = ((data || []) as ProfileTableRow[]).map(
             mapProfileRowToManagedAccount,
           );
+          const { accounts, hasPermissionsTable } = await attachAllowedProfileIds({
+            accounts: baseAccounts,
+            adminClient,
+            supabase,
+          });
           const payload: AdminAccountsResponse = {
             success: true,
             accounts,
@@ -165,6 +201,7 @@ export async function GET(req: NextRequest) {
             totalPages,
             hasServiceRole: true,
             hasProfilesTable: true,
+            hasPermissionsTable,
           };
           return NextResponse.json(payload);
         }
@@ -191,9 +228,18 @@ export async function GET(req: NextRequest) {
         }
         const total = (listData as { total?: number }).total ?? listData.users.length;
         const totalPages = Math.max(1, Math.ceil(total / perPage));
-        const accounts = listData.users
+        const authUsersById = new Map<string, User>(
+          listData.users.map((u) => [u.id.toLowerCase(), u]),
+        );
+        const baseAccounts = listData.users
           .map(mapAuthUserToManagedAccount)
           .sort((a, b) => new Date(b.joinedAt).getTime() - new Date(a.joinedAt).getTime());
+        const { accounts, hasPermissionsTable } = await attachAllowedProfileIds({
+          accounts: baseAccounts,
+          adminClient,
+          supabase,
+          authUsersById,
+        });
 
         const payload: AdminAccountsResponse = {
           success: true,
@@ -204,12 +250,14 @@ export async function GET(req: NextRequest) {
           totalPages,
           hasServiceRole: true,
           hasProfilesTable: !tableMissing ? true : false,
+          hasPermissionsTable,
         };
         return NextResponse.json(payload);
       }
 
       // Filtered search across Auth Admin API pages (capped to prevent runaway scans)
       const collected: ManagedAccount[] = [];
+      const authUsersById = new Map<string, User>();
       let scanPage = 1;
       const scanPerPage = 200;
       while (scanPage <= 10) {
@@ -224,6 +272,9 @@ export async function GET(req: NextRequest) {
           );
         }
         const batch = scanData.users || [];
+        for (const u of batch) {
+          authUsersById.set(u.id.toLowerCase(), u);
+        }
         collected.push(...batch.map(mapAuthUserToManagedAccount));
         if (batch.length < scanPerPage) break;
         scanPage++;
@@ -236,16 +287,23 @@ export async function GET(req: NextRequest) {
         page,
         perPage,
       });
+      const { accounts, hasPermissionsTable } = await attachAllowedProfileIds({
+        accounts: paged.accounts,
+        adminClient,
+        supabase,
+        authUsersById,
+      });
 
       const payload: AdminAccountsResponse = {
         success: true,
-        accounts: paged.accounts,
+        accounts,
         total: paged.total,
         page: paged.page,
         perPage,
         totalPages: paged.totalPages,
         hasServiceRole: true,
         hasProfilesTable: false,
+        hasPermissionsTable,
       };
       return NextResponse.json(payload);
     }
@@ -275,7 +333,12 @@ export async function GET(req: NextRequest) {
     if (!rlsErr && rlsRows) {
       const total = rlsCount ?? rlsRows.length;
       const totalPages = Math.max(1, Math.ceil(total / perPage));
-      const accounts = (rlsRows as ProfileTableRow[]).map(mapProfileRowToManagedAccount);
+      const baseAccounts = (rlsRows as ProfileTableRow[]).map(mapProfileRowToManagedAccount);
+      const { accounts, hasPermissionsTable } = await attachAllowedProfileIds({
+        accounts: baseAccounts,
+        adminClient: null,
+        supabase,
+      });
       const payload: AdminAccountsResponse = {
         success: true,
         accounts,
@@ -285,6 +348,7 @@ export async function GET(req: NextRequest) {
         totalPages,
         hasServiceRole,
         hasProfilesTable: true,
+        hasPermissionsTable,
         setupRequired: true,
         setupMessage:
           "Read-only view: add SUPABASE_SERVICE_ROLE_KEY in .env.local to sync Auth users and enable role/suspend/delete management.",

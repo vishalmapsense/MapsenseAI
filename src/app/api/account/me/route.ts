@@ -10,6 +10,7 @@ import {
   isBootstrapAdminEmail,
   isUserAdmin,
   isUserSuspended,
+  lookupAllowedProfilesForViewer,
   resolveRequestUserContext,
   syncAuthUserToProfile,
 } from "@/utils/supabase/admin";
@@ -38,6 +39,22 @@ export async function GET() {
       }
     }
 
+    const [{ profiles: allowedProfiles }, actingAsAllowedRes] = await Promise.all([
+      lookupAllowedProfilesForViewer({
+        adminClient,
+        supabase: ctx.supabase,
+        viewerId: effectiveActor.id,
+        actorUser: effectiveActor,
+      }),
+      ctx.isImpersonating && ctx.actingAs
+        ? lookupAllowedProfilesForViewer({
+            adminClient,
+            supabase: ctx.supabase,
+            viewerId: ctx.actingAs.id,
+          })
+        : Promise.resolve({ profiles: [], hasPermissionsTable: true }),
+    ]);
+
     const role = getUserRole(effectiveActor);
     const response: AccountMeResponse = {
       id: effectiveActor.id,
@@ -51,6 +68,10 @@ export async function GET() {
       isSuspended: isUserSuspended(effectiveActor),
       isImpersonating: ctx.isImpersonating,
       actingAs: ctx.actingAs,
+      allowedProfiles,
+      ...(ctx.isImpersonating && ctx.actingAs
+        ? { actingAsAllowedProfiles: actingAsAllowedRes.profiles }
+        : {}),
     };
 
     const res = NextResponse.json(response);

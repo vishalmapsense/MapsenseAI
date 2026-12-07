@@ -174,6 +174,7 @@ export async function fetchSessionLayers(
 
 import { toast } from "sonner";
 import { Layers, Loader2, CheckCircle2, AlertCircle } from "lucide-react";
+import { useAuthStore } from "@/stores/useAuthStore";
 
 /**
  * Safe coordinate decimation for dense polygon/line rings to keep GeoJSON
@@ -611,6 +612,9 @@ export async function saveLayer(
   forceSave: boolean = false,
   silent: boolean = false
 ): Promise<boolean> {
+  if (useAuthStore.getState().isImpersonating) {
+    return false;
+  }
   // Update existing dense cache in place; avoid creating partial or sparse cache arrays
   if (layerCache[sessionId] && layerIndex <= layerCache[sessionId].length) {
     layerCache[sessionId][layerIndex] = geojson;
@@ -765,6 +769,9 @@ export async function saveLayer(
  * Delete a specific layer from Supabase by its index.
  */
 export async function deleteLayer(sessionId: string, layerIndex: number): Promise<boolean> {
+  if (useAuthStore.getState().isImpersonating) {
+    return false;
+  }
   try {
     const res = await fetch(`/api/adk-chat/sessions/${sessionId}/layers/${layerIndex}`, {
       method: "DELETE",
@@ -792,6 +799,9 @@ export async function deleteLayer(sessionId: string, layerIndex: number): Promis
  * Used when: session is deleted, or "Clear All" is pressed.
  */
 export async function deleteAllLayers(sessionId: string): Promise<boolean> {
+  if (useAuthStore.getState().isImpersonating) {
+    return false;
+  }
   try {
     const res = await fetch(`/api/adk-chat/sessions/${sessionId}/layers`, {
       method: "DELETE",

@@ -3,6 +3,7 @@
 import React, { useState, useCallback, useMemo, useEffect } from "react";
 import { useMapStore } from "@/stores/useMapStore";
 import { useChatStore } from "@/stores/useChatStore";
+import { useAuthStore } from "@/stores/useAuthStore";
 import { saveLayer } from "@/services/layerSyncService";
 import type {
   LayerStyle,
@@ -170,7 +171,7 @@ export const LayerStylePanel: React.FC<LayerStylePanelProps> = ({
 
   // Auto-persist styled layer to Supabase for the active session
   useEffect(() => {
-    if (!activeSessionId || activeSessionId.startsWith("shared-")) return;
+    if (!activeSessionId || activeSessionId.startsWith("shared-") || useAuthStore.getState().isImpersonating) return;
     if (!currentStyle) return;
 
     const timer = setTimeout(() => {
@@ -592,7 +593,7 @@ export const LayerStylePanel: React.FC<LayerStylePanelProps> = ({
 
   const handleReset = () => {
     clearMapFeatureLayerStyle(layerIndex);
-    if (activeSessionId && !activeSessionId.startsWith("shared-")) {
+    if (activeSessionId && !activeSessionId.startsWith("shared-") && !useAuthStore.getState().isImpersonating) {
       const currentLayers = useMapStore.getState().mapFeatures;
       const currentLayer = currentLayers[layerIndex];
       if (currentLayer) {

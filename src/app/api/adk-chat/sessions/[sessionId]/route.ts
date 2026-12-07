@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { globalSessionService } from "../../route";
 import { cookies } from "next/headers";
 import { reconstructSessionHistory } from "@/lib/agentTraceUtils";
-import { resolveRequestUserContext } from "@/utils/supabase/admin";
+import { ADMIN_SWITCH_COOKIE_NAME, resolveRequestUserContext } from "@/utils/supabase/admin";
 import { resolveEffectiveSessionService } from "@/services/supabaseSessionService";
 
 export async function GET(
@@ -44,7 +44,7 @@ export async function GET(
 
     if (!loaded) {
       // Return empty messages instead of hard 404 to gracefully support new/unsaved sessions
-      return NextResponse.json({
+      const emptyRes = NextResponse.json({
         success: true,
         sessionId,
         messages: [],
@@ -52,13 +52,17 @@ export async function GET(
         mapActions: [],
         failureTraces: [],
       });
+      if (ctx.clearStaleSwitchCookie) {
+        emptyRes.cookies.delete(ADMIN_SWITCH_COOKIE_NAME);
+      }
+      return emptyRes;
     }
 
     const { messages, traces, mapActions, failureTraces } = reconstructSessionHistory(
       loaded.rawEvents,
     );
 
-    return NextResponse.json({
+    const res = NextResponse.json({
       success: true,
       sessionId,
       messages,
@@ -66,6 +70,10 @@ export async function GET(
       mapActions,
       failureTraces,
     });
+    if (ctx.clearStaleSwitchCookie) {
+      res.cookies.delete(ADMIN_SWITCH_COOKIE_NAME);
+    }
+    return res;
   } catch (error: any) {
     console.error("[ADK Session History Error]", error);
     return NextResponse.json(
