@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { globalSessionService } from "../route";
 import { cookies } from "next/headers";
-import { resolveRequestUserContext } from "@/utils/supabase/admin";
+import { ADMIN_SWITCH_COOKIE_NAME, resolveRequestUserContext } from "@/utils/supabase/admin";
 import { resolveEffectiveSessionService } from "@/services/supabaseSessionService";
 
 export async function GET() {
@@ -65,11 +65,15 @@ export async function GET() {
       (a, b) => b.updatedAt - a.updatedAt
     );
 
-    return NextResponse.json({
+    const res = NextResponse.json({
       success: true,
       sessions,
       isImpersonating: ctx.isImpersonating,
     });
+    if (ctx.clearStaleSwitchCookie) {
+      res.cookies.delete(ADMIN_SWITCH_COOKIE_NAME);
+    }
+    return res;
   } catch (error: any) {
     console.error("[ADK Sessions List Error]", error);
     return NextResponse.json(

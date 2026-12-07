@@ -421,7 +421,7 @@ export const ChatInput = ({ isSplit = false }: { isSplit?: boolean }) => {
               disabled={isSwitchingAccount}
               onClick={() => setSettingsOpen(true, "account")}
               className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-border bg-background hover:bg-muted text-[11px] font-medium text-foreground transition-colors cursor-pointer"
-              title="Switch to another user account"
+              title="Switch to another profile"
             >
               <ArrowLeftRight className="w-3 h-3" />
               <span className="hidden sm:inline">Switch</span>

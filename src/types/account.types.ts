@@ -23,6 +23,8 @@ export interface AccountMeResponse {
   isSuspended: boolean;
   isImpersonating?: boolean;
   actingAs?: SwitchedAccountSummary | null;
+  allowedProfiles?: SwitchedAccountSummary[];
+  actingAsAllowedProfiles?: SwitchedAccountSummary[];
 }
 
 export interface ManagedAccount {
@@ -37,6 +39,7 @@ export interface ManagedAccount {
   lastSignInAt: string | null;
   provider?: string;
   isBootstrapAdmin: boolean;
+  allowedProfileIds?: string[];
 }
 
 export interface AdminAccountsResponse {
@@ -48,8 +51,17 @@ export interface AdminAccountsResponse {
   totalPages: number;
   hasServiceRole: boolean;
   hasProfilesTable: boolean;
+  hasPermissionsTable?: boolean;
   setupRequired?: boolean;
   setupMessage?: string;
+}
+
+export interface AdminProfilePermissionsResponse {
+  success: boolean;
+  viewerUserId: string;
+  allowedProfileIds: string[];
+  allowedProfiles: SwitchedAccountSummary[];
+  hasPermissionsTable: boolean;
 }
 
 export interface DatabaseTableStat {

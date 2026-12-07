@@ -7,6 +7,7 @@ import {
   ArrowLeftRight,
   ChevronLeft,
   ChevronRight,
+  Eye,
   Loader2,
   LogIn,
   LogOut,
@@ -19,15 +20,18 @@ import {
   Trash2,
   UserCheck,
   UserCog,
+  Users,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { AdminDatabaseStatsBadge } from "./AdminDatabaseStatsBadge";
+import { AllowedProfilesModal } from "./AllowedProfilesModal";
 import type {
   AccountRole,
   AdminAccountsResponse,
   ManagedAccount,
+  SwitchedAccountSummary,
 } from "@/types/account.types";
 
 interface AccountSettingsTabProps {
@@ -98,6 +102,89 @@ function UserAvatar({
   );
 }
 
+function AllowedProfileRow({
+  profile,
+  isCurrentlyViewing,
+  isSwitchingAccount,
+  onSwitch,
+  onExit,
+  compact = false,
+}: {
+  profile: SwitchedAccountSummary;
+  isCurrentlyViewing?: boolean;
+  isSwitchingAccount: boolean;
+  onSwitch: (profile: SwitchedAccountSummary) => void;
+  onExit?: () => void;
+  compact?: boolean;
+}) {
+  return (
+    <div
+      className={`${compact ? "px-3 py-2" : "px-4 py-3"} flex items-center justify-between gap-3 transition-colors ${
+        isCurrentlyViewing
+          ? "bg-blue-50/50 dark:bg-blue-500/8"
+          : "hover:bg-zinc-50/80 dark:hover:bg-zinc-900/40"
+      }`}
+    >
+      <div className="flex items-center gap-2.5 min-w-0">
+        <UserAvatar
+          src={profile.avatarUrl}
+          name={profile.fullName}
+          email={profile.email}
+          sizeClass={compact ? "w-7 h-7" : "w-8 h-8"}
+          statusDot={profile.isSuspended ? "suspended" : "active"}
+        />
+        <div className="flex flex-col min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+            <span
+              className={`${compact ? "text-xs" : "text-[13px]"} font-medium text-zinc-900 dark:text-zinc-100 truncate`}
+            >
+              {profile.fullName}
+            </span>
+            {isCurrentlyViewing && (
+              <span className="text-[9.5px] font-semibold px-1.5 py-0.2 rounded-full bg-blue-500/15 text-blue-600 dark:text-blue-400 shrink-0">
+                Viewing
+              </span>
+            )}
+            <span className="inline-flex items-center gap-1 text-[9.5px] font-medium px-1.5 py-0.2 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400 shrink-0">
+              <Eye className="w-2.5 h-2.5" />
+              Read-only
+            </span>
+          </div>
+          <span
+            className={`${compact ? "text-[10.5px]" : "text-[11px]"} text-zinc-500 dark:text-zinc-400 truncate`}
+          >
+            {profile.email}
+          </span>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        disabled={isSwitchingAccount}
+        onClick={() => {
+          if (isCurrentlyViewing && onExit) {
+            onExit();
+          } else {
+            onSwitch(profile);
+          }
+        }}
+        className={`inline-flex items-center gap-1.5 h-7 px-3 rounded-md text-[11px] font-medium transition-colors disabled:opacity-40 cursor-pointer shrink-0 ${
+          isCurrentlyViewing
+            ? "bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+            : "border border-zinc-200 dark:border-zinc-700/80 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+        }`}
+      >
+        {isSwitchingAccount && isCurrentlyViewing ? (
+          <Loader2 className="w-3 h-3 animate-spin" />
+        ) : (
+          <ArrowLeftRight className="w-3 h-3" />
+        )}
+        {isCurrentlyViewing ? "Exit" : "Switch"}
+      </button>
+    </div>
+  );
+}
+
 function getPageNumbers(current: number, total: number): Array<number | "ellipsis"> {
   if (total <= 5) {
     return Array.from({ length: total }, (_, i) => i + 1);
@@ -119,6 +206,8 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
   const {
     user,
     accountProfile,
+    allowedProfiles,
+    actingAsAllowedProfiles,
     isImpersonating,
     actingAs,
     isLoadingAccountProfile,
@@ -144,19 +233,29 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
   const [listError, setListError] = useState<string | null>(null);
   const [hasServiceRole, setHasServiceRole] = useState(true);
   const [hasProfilesTable, setHasProfilesTable] = useState(true);
+  const [hasPermissionsTable, setHasPermissionsTable] = useState(true);
   const [setupMessage, setSetupMessage] = useState<string | null>(null);
 
   const [mutatingUserId, setMutatingUserId] = useState<string | null>(null);
   const [confirmDeleteUser, setConfirmDeleteUser] = useState<ManagedAccount | null>(null);
+  const [editingPermissionsFor, setEditingPermissionsFor] = useState<ManagedAccount | null>(null);
+  const [allowedSearch, setAllowedSearch] = useState("");
   const [rowMenu, setRowMenu] = useState<RowMenuState | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  // Ensure server-verified role & profile are loaded when Account tab opens
+  // Refresh server-verified role & allowed profiles whenever Account tab opens or window regains focus
+  const signedInUserId = user?.id;
   useEffect(() => {
-    if (user && (!accountProfile || accountProfile.id !== user.id)) {
-      void fetchAccountProfile();
-    }
-  }, [user, accountProfile, fetchAccountProfile]);
+    if (!signedInUserId) return;
+    void fetchAccountProfile(true);
+    const handleFocus = () => {
+      void fetchAccountProfile(true);
+    };
+    window.addEventListener("focus", handleFocus);
+    return () => {
+      window.removeEventListener("focus", handleFocus);
+    };
+  }, [signedInUserId, fetchAccountProfile]);
 
   // Debounce search input so typing doesn't spam API/Supabase calls
   useEffect(() => {
@@ -226,6 +325,9 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
         }
         setHasServiceRole(Boolean(data.hasServiceRole));
         setHasProfilesTable(Boolean(data.hasProfilesTable));
+        if (data.hasPermissionsTable !== undefined) {
+          setHasPermissionsTable(Boolean(data.hasPermissionsTable));
+        }
         setSetupMessage(data.setupRequired ? data.setupMessage || null : null);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : "Failed to fetch accounts";
@@ -323,11 +425,32 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
     }
   };
 
-  const handleSwitchAccount = async (target: ManagedAccount) => {
+  const handleSwitchAccount = async (target: { id: string }) => {
     setRowMenu(null);
     const ok = await switchAccount(target.id);
     if (ok) {
       onCloseModal();
+    }
+  };
+
+  const handlePermissionsSaved = (
+    viewerUserId: string,
+    allowedProfileIds: string[],
+    permissionsTableReady: boolean,
+  ) => {
+    setHasPermissionsTable(permissionsTableReady);
+    setAccounts((prev) =>
+      prev.map((acc) =>
+        acc.id.toLowerCase() === viewerUserId.toLowerCase()
+          ? { ...acc, allowedProfileIds }
+          : acc,
+      ),
+    );
+    if (
+      (user && viewerUserId.toLowerCase() === user.id.toLowerCase()) ||
+      (actingAs && viewerUserId.toLowerCase() === actingAs.id.toLowerCase())
+    ) {
+      void fetchAccountProfile(true);
     }
   };
 
@@ -346,15 +469,24 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
       return;
     }
     const rect = e.currentTarget.getBoundingClientRect();
-    const menuWidth = 188;
+    const menuWidth = 204;
     const spaceBelow = window.innerHeight - rect.bottom;
-    const openUp = spaceBelow < 190;
+    const openUp = spaceBelow < 230;
     const left = Math.max(12, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 12));
     const top = openUp ? rect.top - 6 : rect.bottom + 6;
     setRowMenu({ account: acc, top, left, openUp });
   };
 
   const pageNumbers = useMemo(() => getPageNumbers(page, totalPages), [page, totalPages]);
+
+  const filteredAllowedProfiles = useMemo(() => {
+    const q = allowedSearch.trim().toLowerCase();
+    if (!q) return allowedProfiles;
+    return allowedProfiles.filter(
+      (p: SwitchedAccountSummary) =>
+        p.fullName.toLowerCase().includes(q) || p.email.toLowerCase().includes(q),
+    );
+  }, [allowedProfiles, allowedSearch]);
 
   if (!user) {
     return (
@@ -407,7 +539,7 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
             {isAdmin
               ? "Profile details and workspace user directory."
-              : "Your signed-in account and session details."}
+              : "Your signed-in account and allowed profiles in reading mode."}
           </p>
         </div>
 
@@ -453,6 +585,90 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
           Sign Out
         </button>
       </div>
+
+      {/* ── Admin Preview: Allowed Profiles of the Currently Viewed User ── */}
+      {isAdmin && isImpersonating && actingAs && (
+        <div className="flex flex-col gap-2.5 rounded-xl border border-blue-200/80 dark:border-blue-500/25 bg-blue-50/40 dark:bg-blue-500/8 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h4 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                Allowed Profiles for {actingAs.fullName}
+              </h4>
+              <span className="text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 tabular-nums">
+                {actingAsAllowedProfiles.length}
+              </span>
+              <span className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+                <Eye className="w-2.5 h-2.5" />
+                Reading mode
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {hasServiceRole && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const matched = accounts.find(
+                      (a) => a.id.toLowerCase() === actingAs.id.toLowerCase(),
+                    );
+                    setEditingPermissionsFor(
+                      matched || {
+                        id: actingAs.id,
+                        email: actingAs.email,
+                        fullName: actingAs.fullName,
+                        avatarUrl: actingAs.avatarUrl,
+                        role: actingAs.role,
+                        isSuspended: actingAs.isSuspended,
+                        bannedUntil: null,
+                        joinedAt: actingAs.joinedAt,
+                        lastSignInAt: null,
+                        isBootstrapAdmin: actingAs.isBootstrapAdmin,
+                        allowedProfileIds: actingAsAllowedProfiles.map((p) => p.id),
+                      },
+                    );
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+                >
+                  <Users className="w-3 h-3" />
+                  Manage
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={isSwitchingAccount}
+                onClick={() => void handleExitSwitched()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40"
+              >
+                <X className="w-3 h-3" />
+                Exit View
+              </button>
+            </div>
+          </div>
+
+          {isLoadingAccountProfile && actingAsAllowedProfiles.length === 0 ? (
+            <div className="py-3 flex items-center gap-2 text-[11px] text-zinc-500">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              Loading allowed profiles...
+            </div>
+          ) : actingAsAllowedProfiles.length === 0 ? (
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              No profiles are currently allowed for {actingAs.fullName}. Click Manage to allow profiles.
+            </p>
+          ) : (
+            <div className="rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-950/70 divide-y divide-zinc-100 dark:divide-zinc-800/70 overflow-hidden">
+              {actingAsAllowedProfiles.map((profile) => (
+                <AllowedProfileRow
+                  key={profile.id}
+                  profile={profile}
+                  compact
+                  isSwitchingAccount={isSwitchingAccount}
+                  onSwitch={(p) => void handleSwitchAccount(p)}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* ── Admin Directory ── */}
       {isAdmin && (
@@ -564,8 +780,8 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
           <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/60 overflow-hidden">
             {/* Table Column Header */}
             <div className="hidden sm:grid sm:grid-cols-12 items-center gap-3 px-4 py-2 border-b border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/80 dark:bg-zinc-900/40 text-[10.5px] font-medium uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
-              <div className="col-span-5">User</div>
-              <div className="col-span-2">Role</div>
+              <div className="col-span-4">User</div>
+              <div className="col-span-3">Role &amp; Access</div>
               <div className="col-span-2">Joined</div>
               <div className="col-span-3 text-right">Actions</div>
             </div>
@@ -588,6 +804,7 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
                   const isSelf = acc.id === user.id;
                   const isBusy = mutatingUserId === acc.id;
                   const isCurrentlyViewing = isImpersonating && actingAs?.id === acc.id;
+                  const allowedCount = acc.allowedProfileIds?.length || 0;
 
                   return (
                     <div
@@ -601,7 +818,7 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
                       }`}
                     >
                       {/* User Info */}
-                      <div className="sm:col-span-5 flex items-center gap-2.5 min-w-0">
+                      <div className="sm:col-span-4 flex items-center gap-2.5 min-w-0">
                         <UserAvatar
                           src={acc.avatarUrl}
                           name={acc.fullName}
@@ -631,8 +848,8 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
                         </div>
                       </div>
 
-                      {/* Role & Suspension */}
-                      <div className="sm:col-span-2 flex items-center gap-1.5 flex-wrap">
+                      {/* Role, Suspension & Profile Access */}
+                      <div className="sm:col-span-3 flex items-center gap-1.5 flex-wrap">
                         {acc.role === "admin" ? (
                           <span className="inline-flex items-center gap-1 text-[10.5px] font-medium px-2 py-0.5 rounded-md bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400">
                             <Shield className="w-2.5 h-2.5" />
@@ -642,6 +859,26 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
                           <span className="text-[10.5px] font-medium px-2 py-0.5 rounded-md bg-zinc-100 text-zinc-600 dark:bg-zinc-800/80 dark:text-zinc-400">
                             User
                           </span>
+                        )}
+                        {acc.role === "user" && (
+                          <button
+                            type="button"
+                            disabled={!hasServiceRole}
+                            onClick={() => setEditingPermissionsFor(acc)}
+                            title={
+                              allowedCount > 0
+                                ? `Manage ${allowedCount} allowed profile${allowedCount === 1 ? "" : "s"} for ${acc.fullName}`
+                                : `Allow profiles for ${acc.fullName} to view in reading mode`
+                            }
+                            className={`inline-flex items-center gap-1 text-[10.5px] font-medium px-2 py-0.5 rounded-md border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                              allowedCount > 0
+                                ? "border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/80 dark:bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-100/80 dark:hover:bg-indigo-500/25"
+                                : "border-zinc-200 dark:border-zinc-700/80 bg-white dark:bg-zinc-900 text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 hover:border-zinc-300 dark:hover:border-zinc-600"
+                            }`}
+                          >
+                            <Users className="w-2.5 h-2.5" />
+                            <span>{allowedCount > 0 ? `${allowedCount} allowed` : "Allow"}</span>
+                          </button>
                         )}
                         {acc.isSuspended && (
                           <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-red-50 text-red-600 dark:bg-red-500/15 dark:text-red-400">
@@ -788,6 +1025,18 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
             </div>
           </div>
 
+          {/* Optional hint if SQL migration for permissions table hasn't run yet */}
+          {!hasPermissionsTable && hasServiceRole && !setupMessage && (
+            <div className="flex items-start gap-2.5 p-2.5 rounded-xl border border-amber-300/60 dark:border-amber-500/25 bg-amber-50/60 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 text-[11px]">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>
+                Allowed-profile assignments are currently using fallback metadata storage. Run{" "}
+                <code className="font-mono">supabase/migrations/20261207_account_view_permissions.sql</code>{" "}
+                in Supabase SQL Editor for scalable relational storage.
+              </span>
+            </div>
+          )}
+
           {/* Delete Confirmation Bar */}
           {confirmDeleteUser && (
             <div className="p-3 rounded-xl border border-red-200 dark:border-red-900/50 bg-red-50/70 dark:bg-red-950/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -822,6 +1071,94 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
         </div>
       )}
 
+      {/* ── Allowed Profiles (Reading Mode) ── */}
+      {(!isAdmin || allowedProfiles.length > 0) && (
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h4 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Allowed Profiles
+              </h4>
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 tabular-nums">
+                {allowedProfiles.length}
+              </span>
+              <span className="inline-flex items-center gap-1 text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+                <Eye className="w-3 h-3" />
+                Reading mode
+              </span>
+              {!isAdmin && isImpersonating && actingAs && (
+                <button
+                  type="button"
+                  disabled={isSwitchingAccount}
+                  onClick={() => void handleExitSwitched()}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 transition-colors cursor-pointer"
+                  title={`Currently viewing ${actingAs.fullName} — click to return`}
+                >
+                  Viewing {actingAs.fullName}
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={isLoadingAccountProfile}
+              onClick={() => void fetchAccountProfile(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-50 dark:hover:bg-zinc-800/80 transition-colors disabled:opacity-50 cursor-pointer"
+              title="Refresh allowed profiles"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${isLoadingAccountProfile ? "animate-spin" : ""}`}
+              />
+              Refresh
+            </button>
+          </div>
+
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 -mt-1">
+            Profiles enabled for your account by an administrator. Switch to inspect their chats and map layers in read-only mode.
+          </p>
+
+          {allowedProfiles.length > 5 && (
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={allowedSearch}
+                onChange={(e) => setAllowedSearch(e.target.value)}
+                placeholder="Search allowed profiles..."
+                className="w-full h-8 pl-8 pr-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/80 text-xs text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600 transition-colors"
+              />
+            </div>
+          )}
+
+          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/60 overflow-hidden divide-y divide-zinc-100 dark:divide-zinc-800/70">
+            {isLoadingAccountProfile && allowedProfiles.length === 0 ? (
+              <div className="py-8 flex items-center justify-center gap-2 text-xs text-zinc-500">
+                <Loader2 className="w-4 h-4 animate-spin text-zinc-400" />
+                Loading allowed profiles...
+              </div>
+            ) : filteredAllowedProfiles.length === 0 ? (
+              <div className="py-8 px-4 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                {allowedProfiles.length === 0
+                  ? "No profiles are currently allowed for your account."
+                  : "No allowed profiles matched your search."}
+              </div>
+            ) : (
+              filteredAllowedProfiles.map((profile) => (
+                <AllowedProfileRow
+                  key={profile.id}
+                  profile={profile}
+                  isCurrentlyViewing={isImpersonating && actingAs?.id === profile.id}
+                  isSwitchingAccount={isSwitchingAccount}
+                  onSwitch={(p) => void handleSwitchAccount(p)}
+                  onExit={() => void handleExitSwitched()}
+                />
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Portal Overflow Actions Menu (avoids container clipping on bottom rows) */}
       {rowMenu &&
         typeof document !== "undefined" &&
@@ -842,7 +1179,7 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
                   left: rowMenu.left,
                   transform: rowMenu.openUp ? "translateY(-100%)" : undefined,
                 }}
-                className="z-[200] w-[188px] rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-xl py-1 text-xs text-zinc-700 dark:text-zinc-200"
+                className="z-[200] w-[204px] rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-xl py-1 text-xs text-zinc-700 dark:text-zinc-200"
               >
                 {(!isSelf || isImpersonating) && (
                   <button
@@ -861,6 +1198,26 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
                     <span>{isCurrentlyViewing || isSelf ? "Exit Account View" : "Switch Account"}</span>
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  disabled={!hasServiceRole}
+                  onClick={() => {
+                    setRowMenu(null);
+                    setEditingPermissionsFor(target);
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <span className="flex items-center gap-2">
+                    <Users className="w-3.5 h-3.5 text-zinc-400" />
+                    <span>Allowed Profiles</span>
+                  </span>
+                  {(target.allowedProfileIds?.length || 0) > 0 && (
+                    <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded-full bg-blue-500/15 text-blue-600 dark:text-blue-400 tabular-nums">
+                      {target.allowedProfileIds?.length}
+                    </span>
+                  )}
+                </button>
 
                 <button
                   type="button"
@@ -910,6 +1267,13 @@ export function AccountSettingsTab({ onCloseModal }: AccountSettingsTabProps) {
           })(),
           document.body,
         )}
+
+      {/* Admin: Manage Allowed Profiles Modal */}
+      <AllowedProfilesModal
+        viewer={editingPermissionsFor}
+        onClose={() => setEditingPermissionsFor(null)}
+        onSaved={handlePermissionsSaved}
+      />
     </div>
   );
 }

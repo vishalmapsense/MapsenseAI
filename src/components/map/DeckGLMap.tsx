@@ -50,6 +50,7 @@ class SafeDrawPolygonMode extends DrawPolygonMode {
 }
 import { useMapStore } from "@/stores/useMapStore";
 import { useChatStore } from "@/stores/useChatStore";
+import { useAuthStore } from "@/stores/useAuthStore";
 import { saveLayer, syncAllLayers, extractLayerName } from "@/services/layerSyncService";
 import { createVisualizationLayer } from "@/utils/layerFactory";
 import { MapContextMenu } from "./MapContextMenu";
@@ -1041,7 +1042,7 @@ export const DeckGLMap = () => {
             setHoverInfo(null);
 
             const activeSessionId = useChatStore.getState().activeSessionId;
-            if (activeSessionId && !activeSessionId.startsWith("shared-")) {
+            if (activeSessionId && !activeSessionId.startsWith("shared-") && !useAuthStore.getState().isImpersonating) {
               if (removedEntireLayer) {
                 syncAllLayers(activeSessionId, updated).catch((e) =>
                   console.warn("[DeckGLMap] Failed to sync layers after delete:", e),
@@ -1167,7 +1168,7 @@ export const DeckGLMap = () => {
             setMapFeatures(updatedByLayer);
             if (editType !== "movePosition") {
               const activeSessionId = useChatStore.getState().activeSessionId;
-              if (activeSessionId && !activeSessionId.startsWith("shared-")) {
+              if (activeSessionId && !activeSessionId.startsWith("shared-") && !useAuthStore.getState().isImpersonating) {
                 modifiedLayers.forEach((lIdx) => {
                   const layerObj = updatedByLayer[lIdx];
                   if (layerObj) {
@@ -1191,7 +1192,7 @@ export const DeckGLMap = () => {
             setMapFeatures([...mapFeatures, newLayerCollection]);
             setDrawFeatures({ type: "FeatureCollection", features: [] });
             const activeSessionId = useChatStore.getState().activeSessionId;
-            if (activeSessionId && !activeSessionId.startsWith("shared-")) {
+            if (activeSessionId && !activeSessionId.startsWith("shared-") && !useAuthStore.getState().isImpersonating) {
               const lName = extractLayerName(newLayerCollection) || `Drawn Layer ${newIndex + 1}`;
               saveLayer(activeSessionId, newIndex, lName, newLayerCollection).catch((e) =>
                 console.warn("[DeckGLMap] Failed to persist drawn layer:", e),

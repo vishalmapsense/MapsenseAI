@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { MessageSquarePlus, Settings, HelpCircle, PanelLeftClose, PanelLeft, MessageSquare, X, LogIn, LogOut, User, Trash2 } from "lucide-react";
+import { MessageSquarePlus, Settings, HelpCircle, PanelLeftClose, PanelLeft, MessageSquare, X, LogIn, LogOut, User, Trash2, ArrowLeftRight } from "lucide-react";
 import { useSidebarStore } from "@/stores/useSidebarStore";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { SidebarItem } from "./SidebarItem";
@@ -16,7 +16,7 @@ import { toast } from "sonner";
 export const Sidebar = () => {
   const { isCollapsed, toggleCollapse, isMobileOpen, setMobileOpen } = useSidebarStore();
   const { setChatOpen, sessions, activeSessionId, setActiveSession, createNewSession, fetchSessions, loadSessionHistory, deleteSession, deleteAllSessions, renameSession, shareSession, mySharedSessions, fetchMySharedSessions } = useChatStore();
-  const { user, isImpersonating, actingAs, signInWithGoogle, signOut, isLoading: authLoading } = useAuthStore();
+  const { user, accountProfile, allowedProfiles, isImpersonating, actingAs, signInWithGoogle, signOut, isLoading: authLoading } = useAuthStore();
   const { isSettingsOpen: settingsOpen, setSettingsOpen } = useModelSettingsStore();
   const [isDeleteAllModalOpen, setIsDeleteAllModalOpen] = useState(false);
 
@@ -264,11 +264,23 @@ export const Sidebar = () => {
               )}
             </div>
             {!isCollapsed && (
-              <div className="flex flex-col truncate flex-1">
+              <div className="flex flex-col truncate flex-1 min-w-0">
                 <span className="text-sm font-medium text-sidebar-foreground truncate">
                   {isImpersonating && actingAs ? actingAs.fullName : (user.user_metadata?.full_name || "User")}
                 </span>
+                {isImpersonating && actingAs ? (
+                  <span className="text-[10px] font-medium text-amber-600 dark:text-amber-400 truncate">
+                    Reading mode
+                  </span>
+                ) : allowedProfiles.length > 0 ? (
+                  <span className="text-[10px] text-muted-foreground truncate">
+                    {allowedProfiles.length} allowed profile{allowedProfiles.length === 1 ? "" : "s"}
+                  </span>
+                ) : null}
               </div>
+            )}
+            {!isCollapsed && (accountProfile?.isAdmin || allowedProfiles.length > 0 || isImpersonating) && (
+              <ArrowLeftRight className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
             )}
           </div>
         ) : (

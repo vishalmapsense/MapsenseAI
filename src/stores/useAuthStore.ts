@@ -9,6 +9,8 @@ import type {
 interface AuthState {
   user: User | null;
   accountProfile: AccountMeResponse | null;
+  allowedProfiles: SwitchedAccountSummary[];
+  actingAsAllowedProfiles: SwitchedAccountSummary[];
   isImpersonating: boolean;
   actingAs: SwitchedAccountSummary | null;
   isLoading: boolean;
@@ -35,6 +37,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
   return {
     user: null,
     accountProfile: null,
+    allowedProfiles: [],
+    actingAsAllowedProfiles: [],
     isImpersonating: false,
     actingAs: null,
     isLoading: true,
@@ -50,6 +54,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
       if (!currentUser) {
         set({
           accountProfile: null,
+          allowedProfiles: [],
+          actingAsAllowedProfiles: [],
           isImpersonating: false,
           actingAs: null,
           isLoadingAccountProfile: false,
@@ -66,11 +72,15 @@ export const useAuthStore = create<AuthState>((set, get) => {
         return inFlightProfileFetch;
       }
 
+      const prevImpersonating = get().isImpersonating;
+      const prevActingAsId = get().actingAs?.id || null;
+
       set({ isLoadingAccountProfile: true });
       inFlightProfileFetch = (async () => {
         try {
           const res = await fetch("/api/account/me", { cache: "no-store" });
           if (!res.ok) {
+            set({ isLoadingAccountProfile: false });
             return null;
           }
           const data = (await res.json()) as AccountMeResponse;
@@ -81,6 +91,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
             set({
               user: null,
               accountProfile: null,
+              allowedProfiles: [],
+              actingAsAllowedProfiles: [],
               isImpersonating: false,
               actingAs: null,
               isLoadingAccountProfile: false,
@@ -89,12 +101,27 @@ export const useAuthStore = create<AuthState>((set, get) => {
             return null;
           }
           loadedProfileUserId = data.id;
+          const nextImpersonating = Boolean(data.isImpersonating && data.actingAs);
+          const nextActingAs = data.actingAs || null;
+          const nextAllowedProfiles = Array.isArray(data.allowedProfiles)
+            ? data.allowedProfiles
+            : [];
+          const nextActingAsAllowedProfiles =
+            nextImpersonating && Array.isArray(data.actingAsAllowedProfiles)
+              ? data.actingAsAllowedProfiles
+              : [];
           set({
             accountProfile: data,
-            isImpersonating: Boolean(data.isImpersonating && data.actingAs),
-            actingAs: data.actingAs || null,
+            allowedProfiles: nextAllowedProfiles,
+            actingAsAllowedProfiles: nextActingAsAllowedProfiles,
+            isImpersonating: nextImpersonating,
+            actingAs: nextActingAs,
             isLoadingAccountProfile: false,
           });
+          if (prevImpersonating && (!nextImpersonating || nextActingAs?.id !== prevActingAsId)) {
+            const { useChatStore } = await import("./useChatStore");
+            await useChatStore.getState().reloadWorkspaceForAccountChange();
+          }
           return data;
         } catch (err) {
           console.warn("[AuthStore] Failed to fetch account profile:", err);
@@ -112,7 +139,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
       if (get().isSwitchingAccount) return false;
       set({ isSwitchingAccount: true });
       try {
-        const res = await fetch("/api/admin/switch-account", {
+        const res = await fetch("/api/account/switch", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ targetUserId }),
@@ -134,11 +161,13 @@ export const useAuthStore = create<AuthState>((set, get) => {
         set((state) => ({
           isImpersonating: nextImpersonating,
           actingAs: nextActingAs,
+          actingAsAllowedProfiles: [],
           accountProfile: state.accountProfile
             ? {
                 ...state.accountProfile,
                 isImpersonating: nextImpersonating,
                 actingAs: nextActingAs,
+                actingAsAllowedProfiles: [],
               }
             : state.accountProfile,
         }));
@@ -147,14 +176,17 @@ export const useAuthStore = create<AuthState>((set, get) => {
           import("./useChatStore"),
           import("sonner"),
         ]);
-        await useChatStore.getState().reloadWorkspaceForAccountChange();
+        await Promise.all([
+          useChatStore.getState().reloadWorkspaceForAccountChange(),
+          get().fetchAccountProfile(true),
+        ]);
 
         if (nextImpersonating && nextActingAs) {
           toast.success(
-            `Switched view to ${nextActingAs.fullName} (${nextActingAs.email})`,
+            `Switched to ${nextActingAs.fullName} (${nextActingAs.email}) — Reading mode`,
           );
         } else {
-          toast.success("Returned to your own account");
+          toast.success("Returned to your account");
         }
         return true;
       } catch (err: unknown) {
@@ -172,7 +204,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
       if (get().isSwitchingAccount) return false;
       set({ isSwitchingAccount: true });
       try {
-        const res = await fetch("/api/admin/switch-account", {
+        const res = await fetch("/api/account/switch", {
           method: "DELETE",
         });
         if (!res.ok) {
@@ -182,11 +214,13 @@ export const useAuthStore = create<AuthState>((set, get) => {
         set((state) => ({
           isImpersonating: false,
           actingAs: null,
+          actingAsAllowedProfiles: [],
           accountProfile: state.accountProfile
             ? {
                 ...state.accountProfile,
                 isImpersonating: false,
                 actingAs: null,
+                actingAsAllowedProfiles: [],
               }
             : state.accountProfile,
         }));
@@ -196,7 +230,11 @@ export const useAuthStore = create<AuthState>((set, get) => {
           import("sonner"),
         ]);
         await useChatStore.getState().reloadWorkspaceForAccountChange();
-        toast.success("Returned to your admin account");
+        toast.success(
+          get().accountProfile?.isAdmin
+            ? "Returned to your admin account"
+            : "Returned to your account",
+        );
         return true;
       } catch (err: unknown) {
         const { toast } = await import("sonner");
@@ -224,12 +262,14 @@ export const useAuthStore = create<AuthState>((set, get) => {
     },
 
     signOut: async () => {
-      await fetch("/api/admin/switch-account", { method: "DELETE" }).catch(() => {});
+      await fetch("/api/account/switch", { method: "DELETE" }).catch(() => {});
       await supabase.auth.signOut();
       loadedProfileUserId = null;
       set({
         user: null,
         accountProfile: null,
+        allowedProfiles: [],
+        actingAsAllowedProfiles: [],
         isImpersonating: false,
         actingAs: null,
       });
@@ -267,6 +307,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
             loadedProfileUserId = null;
             set({
               accountProfile: null,
+              allowedProfiles: [],
+              actingAsAllowedProfiles: [],
               isImpersonating: false,
               actingAs: null,
             });
