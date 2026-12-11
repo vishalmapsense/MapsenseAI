@@ -15,7 +15,10 @@ import { cookies } from "next/headers";
 import { createClient } from "@/utils/supabase/server";
 import { resolveRequestUserContext } from "@/utils/supabase/admin";
 import { createADKAgent } from "@/agents/adkAgent";
-import type { SpatialDataBuffer } from "@/agents/utils/spatialDataInterceptor";
+import {
+  extractJsonFromTextBlock,
+  type SpatialDataBuffer,
+} from "@/agents/utils/spatialDataInterceptor";
 import type { TabularDataBuffer } from "@/agents/utils/tabularDataInterceptor";
 import type { MapCommand } from "@/stores/useMapStore";
 import {
@@ -1146,12 +1149,10 @@ export async function POST(req: NextRequest) {
                         typeof block.text === "string"
                       ) {
                         const trimmed = block.text.trim();
-                        if (
-                          trimmed.startsWith("{") ||
-                          trimmed.startsWith("[")
-                        ) {
+                        const embeddedJson = extractJsonFromTextBlock(trimmed);
+                        if (embeddedJson) {
                           norm = normalizeToGeoJSON(
-                            trimmed,
+                            embeddedJson,
                             res.name || "Mapbox Data",
                           );
                         }
@@ -1529,6 +1530,8 @@ export async function POST(req: NextRequest) {
             }
           }
 
+          let addedSpatialLayer = false;
+
           for (const item of spatialDataBuffer) {
             // Deduplication: Skip emitting ADD_GEOJSON for tools that have dedicated command handling
             if (item.toolName === "compare_pincodes_locus_score" && compareCmd) {
@@ -1558,6 +1561,7 @@ export async function POST(req: NextRequest) {
                     type: "ADD_GEOJSON",
                     payload: { geojson: resolved, label: item.label },
                   });
+                  addedSpatialLayer = true;
                   console.log(
                     `  ✅ Resolved and added ${resolved.features.length} features from ${uri}`,
                   );
@@ -1585,6 +1589,7 @@ export async function POST(req: NextRequest) {
                   return !seen.has(key);
                 });
                 existingCmd.payload.geojson.features.push(...newToAdd);
+                addedSpatialLayer = true;
                 console.log(
                   `  ✅ Merged ${newToAdd.length} features into existing command "${item.label}" (Total: ${existingCmd.payload.geojson.features.length})`,
                 );
@@ -1593,11 +1598,21 @@ export async function POST(req: NextRequest) {
                   type: "ADD_GEOJSON",
                   payload: { geojson: item.geojson, label: item.label },
                 });
+                addedSpatialLayer = true;
                 console.log(
                   `  ✅ Added ${item.geojson.features.length} features from ${item.toolName} (buffer)`,
                 );
               }
             }
+          }
+
+          if (
+            addedSpatialLayer &&
+            !clientToolCommands.some((c) =>
+              ["FIT_BOUNDS", "FLY_TO", "SET_ZOOM", "ZOOM_IN", "ZOOM_OUT"].includes(c.type),
+            )
+          ) {
+            clientToolCommands.push({ type: "FIT_BOUNDS", payload: {} });
           }
         }
 

@@ -54,6 +54,82 @@ export function decodePolyline(str: string, precision = 6): [number, number][] {
   return coordinates;
 }
 
+const RAW_GEOM_TYPES = [
+  "Point",
+  "MultiPoint",
+  "LineString",
+  "MultiLineString",
+  "Polygon",
+  "MultiPolygon",
+  "GeometryCollection",
+];
+
+type CoordinatePointObj = {
+  longitude?: number;
+  latitude?: number;
+  lng?: number;
+  lat?: number;
+  lon?: number;
+};
+
+function extractLngLatFromPointObj(pt: unknown): [number, number] | null {
+  if (!pt || typeof pt !== "object" || Array.isArray(pt)) return null;
+  const obj = pt as CoordinatePointObj;
+  const lng = obj.longitude ?? obj.lng ?? obj.lon;
+  const lat = obj.latitude ?? obj.lat;
+  if (typeof lng === "number" && Number.isFinite(lng) && typeof lat === "number" && Number.isFinite(lat)) {
+    return [lng, lat];
+  }
+  return null;
+}
+
+function inferGeometryTypeFromCoords(coords: unknown[]): "Point" | "LineString" | "Polygon" | "MultiPolygon" {
+  let depth = 0;
+  let curr: unknown = coords;
+  while (Array.isArray(curr) && curr.length > 0) {
+    depth++;
+    curr = curr[0];
+  }
+  if (depth === 2) return "LineString";
+  if (depth === 3) return "Polygon";
+  if (depth >= 4) return "MultiPolygon";
+  return "Point";
+}
+
+function omitObjectKeys(
+  source: Record<string, unknown>,
+  keysToOmit: string[],
+): Record<string, unknown> {
+  const omit = new Set(keysToOmit);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(source)) {
+    if (!omit.has(k)) out[k] = v;
+  }
+  return out;
+}
+
+function buildSingleFeatureCollection(
+  geometry: Record<string, unknown>,
+  properties: Record<string, unknown>,
+  defaultLabel: string,
+) {
+  const name = String(properties.name || properties.title || defaultLabel);
+  return {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        geometry,
+        properties: {
+          ...properties,
+          name,
+        },
+      },
+    ],
+    properties: { title: name },
+  };
+}
+
 /**
  * Normalizes any spatial input (Mapbox API responses, Directions, Isochrones,
  * encoded Polylines, raw Geometries, Features, or FeatureCollections) into a
@@ -188,15 +264,18 @@ export function normalizeToGeoJSON(rawData: any, defaultLabel: string = "Spatial
     };
   }
 
-  // 4. Single GeoJSON Feature ({ type: "Feature", geometry: ... })
-  if (data.type === "Feature" || (data.geometry && data.properties && !data.type)) {
-    let feature = { type: "Feature", ...data };
+  // 4. Single GeoJSON Feature ({ type: "Feature", geometry: ... }) OR object wrapping `geometry`
+  //    (e.g. UnionTool `{ geometry, type: "Polygon" }`, ConvexTool, IntersectTool, DifferenceTool).
+  //    Must run BEFORE raw Geometry check so `{ geometry, type: "Polygon" }` isn't misread as bare Geometry.
+  if (data.type === "Feature") {
+    const feature = { type: "Feature", ...data };
     if (typeof feature.geometry === "string") {
       const coords = decodePolyline(feature.geometry);
       if (coords.length > 0) {
         feature.geometry = { type: "LineString", coordinates: coords };
       }
     }
+    if (!feature.geometry) return null;
     if (!feature.properties) {
       feature.properties = { name: defaultLabel };
     }
@@ -206,34 +285,56 @@ export function normalizeToGeoJSON(rawData: any, defaultLabel: string = "Spatial
     };
   }
 
+  if (data.geometry && !Array.isArray(data.coordinates)) {
+    let resolvedGeom: unknown = data.geometry;
+    if (typeof resolvedGeom === "string") {
+      const coords = decodePolyline(resolvedGeom);
+      if (coords.length > 0) {
+        resolvedGeom = { type: "LineString", coordinates: coords };
+      }
+    }
+    if (resolvedGeom && typeof resolvedGeom === "object" && !Array.isArray(resolvedGeom)) {
+      const geomObj = resolvedGeom as Record<string, unknown>;
+      if (
+        typeof geomObj.type === "string" &&
+        RAW_GEOM_TYPES.includes(geomObj.type) &&
+        (Array.isArray(geomObj.coordinates) || Array.isArray(geomObj.geometries))
+      ) {
+        const rest = omitObjectKeys(data as Record<string, unknown>, ["geometry", "properties", "type"]);
+        const props = data.properties && typeof data.properties === "object"
+          ? (data.properties as Record<string, unknown>)
+          : { ...rest, name: rest.name || rest.title || defaultLabel };
+        return buildSingleFeatureCollection(geomObj, props, defaultLabel);
+      }
+    }
+  }
+
   // 5. Bare GeoJSON Geometry ({ type: "LineString" | "Polygon" | "Point", coordinates: [...] })
   //    Also handles Sequelize boundary rows ({ id, dtname, type: "MultiPolygon", coordinates: [...] }).
-  const GEOM_TYPES = ["Point", "MultiPoint", "LineString", "MultiLineString", "Polygon", "MultiPolygon", "GeometryCollection"];
-  if (data.type && GEOM_TYPES.includes(data.type)) {
+  if (
+    data.type &&
+    RAW_GEOM_TYPES.includes(data.type) &&
+    (Array.isArray(data.coordinates) || Array.isArray(data.geometries))
+  ) {
     const geometry =
       data.type === "GeometryCollection"
         ? { type: data.type, geometries: data.geometries }
         : { type: data.type, coordinates: data.coordinates };
-    const { type: _geomType, coordinates: _coords, geometries: _geoms, ...restProps } = data;
-    return {
-      type: "FeatureCollection",
-      features: [
-        {
-          type: "Feature",
-          geometry,
-          properties: {
-            ...restProps,
-            name:
-              data.name ||
-              data.title ||
-              data.dtname ||
-              data.officeName ||
-              data.zipcode ||
-              defaultLabel,
-          },
-        },
-      ],
-    };
+    const restProps = omitObjectKeys(data as Record<string, unknown>, ["type", "coordinates", "geometries"]);
+    return buildSingleFeatureCollection(
+      geometry,
+      {
+        ...restProps,
+        name:
+          data.name ||
+          data.title ||
+          data.dtname ||
+          data.officeName ||
+          data.zipcode ||
+          defaultLabel,
+      },
+      defaultLabel,
+    );
   }
 
   // 6. Array of features
@@ -345,22 +446,84 @@ export function normalizeToGeoJSON(rawData: any, defaultLabel: string = "Spatial
     }
   }
 
-  // 8. Custom raw object with coordinates but no geometry type (e.g. { id, coordinates })
+  // 8. Mapbox MCP Turf geometry outputs (buffer_tool, simplify_tool, bbox_tool, centroid_tool, etc.)
+  if (Array.isArray(data.bufferedPolygon) && data.bufferedPolygon.length > 0) {
+    const inferredType = inferGeometryTypeFromCoords(data.bufferedPolygon);
+    const { bufferedPolygon, ...rest } = data;
+    const bufferLabel =
+      data.distance !== undefined && data.units
+        ? `${data.distance} ${data.units} Buffer`
+        : defaultLabel;
+    return buildSingleFeatureCollection(
+      { type: inferredType === "MultiPolygon" ? "MultiPolygon" : "Polygon", coordinates: bufferedPolygon },
+      { ...rest, name: data.name || bufferLabel },
+      bufferLabel,
+    );
+  }
+
+  if (Array.isArray(data.simplified) && data.simplified.length > 0) {
+    const inferredType = inferGeometryTypeFromCoords(data.simplified);
+    const { simplified, ...rest } = data;
+    return buildSingleFeatureCollection(
+      { type: inferredType, coordinates: simplified },
+      { ...rest, name: data.name || "Simplified Geometry" },
+      defaultLabel,
+    );
+  }
+
+  if (
+    Array.isArray(data.bbox) &&
+    data.bbox.length === 4 &&
+    data.bbox.every((n: unknown) => typeof n === "number" && Number.isFinite(n))
+  ) {
+    const [minLon, minLat, maxLon, maxLat] = data.bbox as [number, number, number, number];
+    const { bbox, ...rest } = data;
+    return buildSingleFeatureCollection(
+      {
+        type: "Polygon",
+        coordinates: [[[minLon, minLat], [maxLon, minLat], [maxLon, maxLat], [minLon, maxLat], [minLon, minLat]]],
+      },
+      { ...rest, bbox, name: data.name || "Bounding Box" },
+      "Bounding Box",
+    );
+  }
+
+  if (Array.isArray(data.points_within)) {
+    const features = data.points_within
+      .map((pt: unknown, idx: number) => {
+        const coords = extractLngLatFromPointObj(pt);
+        if (!coords) return null;
+        return {
+          type: "Feature",
+          geometry: { type: "Point", coordinates: coords },
+          properties: { name: `Point ${idx + 1}`, count: data.count, total: data.total },
+        };
+      })
+      .filter(Boolean);
+    return features.length > 0 ? { type: "FeatureCollection", features } : null;
+  }
+
+  for (const [key, labelPrefix] of [
+    ["centroid", "Centroid"],
+    ["destination", "Destination"],
+    ["midpoint", "Midpoint"],
+    ["nearest", "Nearest Point"],
+  ] as const) {
+    const coords = extractLngLatFromPointObj(data[key]);
+    if (coords) {
+      const rest = omitObjectKeys(data as Record<string, unknown>, [key, "from", "to"]);
+      return buildSingleFeatureCollection(
+        { type: "Point", coordinates: coords },
+        { ...rest, name: data.name || labelPrefix },
+        labelPrefix,
+      );
+    }
+  }
+
+  // 8b. Custom raw object with coordinates but no geometry type (e.g. { id, coordinates })
   if (Array.isArray(data.coordinates)) {
     console.log(`[SpatialNormalizer] Found raw 'coordinates' property. Inferring geometry type...`);
-    
-    // Simple heuristic to infer geometry type by depth of the array
-    let depth = 0;
-    let curr = data.coordinates;
-    while (Array.isArray(curr) && curr.length > 0) {
-      depth++;
-      curr = curr[0];
-    }
-    
-    let inferredType = "Point";
-    if (depth === 2) inferredType = "LineString";
-    if (depth === 3) inferredType = "Polygon";
-    if (depth === 4) inferredType = "MultiPolygon";
+    const inferredType = inferGeometryTypeFromCoords(data.coordinates);
 
     return {
       type: "FeatureCollection",
@@ -371,7 +534,7 @@ export function normalizeToGeoJSON(rawData: any, defaultLabel: string = "Spatial
             type: inferredType,
             coordinates: data.coordinates,
           },
-          properties: { 
+          properties: {
             ...data,
             coordinates: undefined, // do not duplicate geometry in properties
             name: data.name || data.title || data.officeName || data.zipcode || defaultLabel,

@@ -677,25 +677,42 @@ export const executeClientCommands = async (
           break;
         }
         case "BUFFER_GEOMETRY": {
-          const distance = cmd.payload?.distance || 1;
+          const distance = Number(cmd.payload?.distance) || 1;
           const { longitude, latitude } = useMapStore.getState().viewState;
-          if (longitude !== undefined && latitude !== undefined) {
-            const center = [longitude, latitude];
-            const bufferFeature = turf.circle(center, distance, {
+          const hasExplicitCoords =
+            typeof cmd.payload?.lat === "number" &&
+            Number.isFinite(cmd.payload.lat) &&
+            typeof cmd.payload?.lng === "number" &&
+            Number.isFinite(cmd.payload.lng);
+          const centerLng = hasExplicitCoords ? cmd.payload.lng : longitude;
+          const centerLat = hasExplicitCoords ? cmd.payload.lat : latitude;
+
+          if (centerLng !== undefined && centerLat !== undefined) {
+            const label = `${distance} km Buffer`;
+            const circleFeature = turf.circle([centerLng, centerLat], distance, {
               units: "kilometers",
+              properties: { name: label, distance, units: "kilometers" },
             });
+            const bufferCollection = {
+              type: "FeatureCollection",
+              features: [circleFeature],
+              properties: { title: label },
+            };
 
             const store = useMapStore.getState();
             const newIndex = store.mapFeatures.length;
-            store.setMapFeatures([...store.mapFeatures, bufferFeature as any]);
+            store.setMapFeatures([...store.mapFeatures, bufferCollection as any]);
+            if (hasExplicitCoords) {
+              store.triggerZoomToFit();
+            }
 
             // Persist: save-after-success
             if (sessionId) {
               saveLayer(
                 sessionId,
                 newIndex,
-                `${distance}km Buffer`,
-                bufferFeature,
+                label,
+                bufferCollection,
               ).catch((e) =>
                 console.error(
                   "[MapExecutor] Failed to persist buffer to Supabase:",
@@ -707,7 +724,7 @@ export const executeClientCommands = async (
             results.push({
               success: true,
               code: "SUCCESS",
-              message: `Drew a ${distance}km buffer at the center of the map.`,
+              message: `Drew a ${distance}km buffer centered at [${centerLng.toFixed(4)}, ${centerLat.toFixed(4)}].`,
             });
           } else {
             throw new Error("Could not determine map center for buffer.");

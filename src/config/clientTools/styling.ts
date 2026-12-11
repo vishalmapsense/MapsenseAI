@@ -16,29 +16,10 @@ export const STYLING_TOOLS: ClientToolDefinition[] = [
     type: "function",
     name: "map_style_layer",
     description:
-      "Apply custom, data-driven, 3D, or rule-based visual styling to a map layer with 100% deterministic output.\n" +
-      "DETERMINISM MANDATE: The layer type and colors you pass here will appear on the map, and MUST be the EXACT ones you describe in chat. Never guess or let colors be random.\n\n" +
-      "1. LAYER TYPES (visualizationType):\n" +
-      "   • 'GeoJsonLayer' — Standard vector boundaries, polygons, lines, or points. Supports 3D extrusion (extruded: true) and outlines (filled: false).\n" +
-      "   • 'HeatmapLayer' — Smooth density heat surface for dense points.\n" +
-      "   • 'HexagonLayer' — 3D hexagonal bins with dynamic height.\n" +
-      "   • 'ScatterplotLayer' — High-performance circle points with custom radius.\n" +
-      "   • 'GridLayer' — 3D rectangular grid cell aggregation.\n\n" +
-      "2. DETERMINISTIC COLOR OPTIONS (Available Hex & Names):\n" +
-      "   • Red: '#ef4444' | Crimson: '#dc2626' | Ruby: '#e11d48' | Rose: '#f43f5e'\n" +
-      "   • Blue: '#3b82f6' | Royal: '#2563eb' | Navy: '#1e3a8a' | Sky: '#0ea5e9'\n" +
-      "   • Green: '#22c55e' | Emerald: '#10b981' | Forest: '#166534' | Lime: '#84cc16'\n" +
-      "   • Yellow: '#eab308' | Gold: '#f59e0b'\n" +
-      "   • Orange: '#f97316' | Amber: '#d97706'\n" +
-      "   • Purple: '#a855f7' | Violet: '#8b5cf6' | Indigo: '#6366f1'\n" +
-      "   • Cyan: '#06b6d4' | Teal: '#14b8a6' | Turquoise: '#2dd4bf'\n" +
-      "   • Pink: '#ec4899' | Magenta: '#d946ef'\n" +
-      "   • Neutral: Slate '#64748b' | Dark '#1e293b' | White '#ffffff'\n\n" +
-      "3. STYLING MODES:\n" +
-      "   • 'category' — Explicit category mapping: mapping: { 'High': { fillColor: '#ef4444' }, 'Low': { fillColor: '#22c55e' } }. Or valueGroups: { 'South': [...], 'North': [...] } with matching mapping.\n" +
-      "   • 'gradient' — Smooth numeric ramp: field: 'pop', minColor: '#3b82f6', maxColor: '#ef4444' (or multi-stop colorRange).\n" +
-      "   • 'solid' — Flat color or boundary outline: fillColor: '#3b82f6' (or filled: false, stroked: true, lineColor: 'gold', lineWidth: 3).\n" +
-      "   • 3D EXTRUSION — extruded: true, elevationField: 'pop', elevationScale: 0.5 (auto-tilts camera to 3D perspective).",
+      "Apply deterministic visual styling to a map layer (the exact layer type and colors passed here render on DeckGL and must match your chat summary). " +
+      "Supports visualizationType ('GeoJsonLayer'|'HeatmapLayer'|'HexagonLayer'|'ScatterplotLayer'|'GridLayer'), " +
+      "style.type ('category' with mapping/valueGroups/rules/ranges, 'gradient' with minColor/maxColor/colorRange, or 'solid' with fillColor/lineColor/filled:false for outline), " +
+      "and 3D extrusion (extruded:true, elevationField, elevationScale). Use hex codes (e.g. #ef4444, #3b82f6, #22c55e, #eab308, #f97316, #a855f7, #06b6d4).",
     parameters: {
       type: "object",
       properties: {

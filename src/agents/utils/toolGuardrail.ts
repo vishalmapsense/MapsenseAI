@@ -255,6 +255,30 @@ export const toolGuardrailCallback = async (params: {
     );
   }
 
+  // 1f. Normalize get_district_data names to Title Case when all-lower/all-upper (Playg backend lookup is case-sensitive)
+  if (toolName === "get_district_data" && params.args) {
+    const toDistrictTitleCase = (val: string): string => {
+      const trimmed = val.trim().replace(/\s+/g, " ");
+      if (!trimmed) return trimmed;
+      if (trimmed === trimmed.toLowerCase() || trimmed === trimmed.toUpperCase()) {
+        return trimmed.replace(/\b[a-zA-Z]+/g, (w) => w[0].toUpperCase() + w.slice(1).toLowerCase());
+      }
+      return trimmed;
+    };
+    if (typeof params.args.dtname === "string") {
+      params.args.dtname = toDistrictTitleCase(params.args.dtname);
+    }
+    if (Array.isArray(params.args.multipleDtnames)) {
+      params.args.multipleDtnames = params.args.multipleDtnames.map((d) =>
+        typeof d === "string" ? toDistrictTitleCase(d) : d,
+      );
+    }
+    console.log(
+      `🔧 [Guardrail] Normalized get_district_data args:`,
+      JSON.stringify({ dtname: params.args.dtname, multipleDtnames: params.args.multipleDtnames }),
+    );
+  }
+
   if (!toolName || !GUARDED_TOOLS.has(toolName)) {
     return undefined; // Not guarded — allow execution
   }
