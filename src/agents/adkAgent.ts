@@ -45,7 +45,7 @@ import {
 const SHARED_GLOBAL_RULES =
   "GLOBAL RULES:\n" +
   "- Language: Reply in the user's exact language (Hindi, Hinglish, or English); default to clear English if mixed/neutral.\n" +
-  "- Clarity & HITL: Never guess missing/ambiguous params. When multiple options match, list 2-5 candidates with distinguishing context and end with clickable `[OPTION: <choice>]` chips. Only call `request_user_permission` before destructive/guarded tools (`map_clear_layers`, `map_delete_geometry`) or heavy bulk operations.\n" +
+  "- Clarity & HITL: Never guess missing/ambiguous params. When multiple options match, list 2-5 candidates with distinguishing context and end with clickable `[OPTION: <choice>]` chips. Guarded destructive tools (`map_clear_layers`, `map_delete_geometry`) pause automatically via ADK confirmation — call them directly when requested.\n" +
   "- Safety: Refuse requests exceeding >250 items/calls even if permitted, and offer a smaller batch (<=50).\n" +
   "- Zero Hallucination: Never invent coordinates, routes, tables, or map actions; report only verified tool results from the current turn.";
 
@@ -147,13 +147,13 @@ function buildMapUiInstruction(context: ReadonlyContext): string {
     parts.push(
       "NAVIGATION, LAYERS & FILES:\n" +
         "- Camera: map_fly_to, map_fit_bounds, map_zoom_in/out, map_set_zoom, map_rotate, map_reset_rotation, map_toggle_3d.\n" +
-        "- Layers: map_set_base (osm|carto-light|carto-dark|satellite), map_toggle_layer, map_clear_layers (requires `request_user_permission` first), map_load_url (for HTTP/HTTPS URLs or EVERY `local-file://` in [ATTACHED_LOCAL_FILES]; NEVER use for mapbox:// or Response_URL).",
+        "- Layers: map_set_base (osm|carto-light|carto-dark|satellite), map_toggle_layer, map_clear_layers (runtime requests user confirmation automatically), map_load_url (for HTTP/HTTPS URLs or EVERY `local-file://` in [ATTACHED_LOCAL_FILES]; NEVER use for mapbox:// or Response_URL).",
     );
   }
 
   if (mode === "all") {
     parts.push(
-      "DRAWING & GEOMETRY: map_add/remove/move_marker, map_add_geojson, map_draw_point/line/polygon/circle/rectangle, map_edit/delete_geometry (`delete` requires `request_user_permission` first), map_simplify/buffer_geometry, map_split/merge_polygons, map_select_layer (when user wants to search inside a boundary without specifying one).",
+      "DRAWING & GEOMETRY: map_add/remove/move_marker, map_add_geojson, map_draw_point/line/polygon/circle/rectangle, map_edit/delete_geometry (`delete` confirms with user automatically), map_simplify/buffer_geometry, map_split/merge_polygons, map_select_layer (when user wants to search inside a boundary without specifying one).",
     );
   }
 
@@ -211,8 +211,10 @@ export function createADKAgent(
   const _spatialBuffer: SpatialDataBuffer = spatialDataBuffer || [];
   // Shared buffer for intercepted DuckDB tabular data
   const _tabularBuffer: TabularDataBuffer = tabularDataBuffer || [];
-  // 1. Map all client tools to ADK FunctionTools
-  const adkClientTools = ALL_CLIENT_TOOLS.map((clientTool) => {
+  // 1. Map all client tools to ADK FunctionTools (confirmation is handled natively via ADK ToolConfirmation in toolGuardrailCallback)
+  const adkClientTools = ALL_CLIENT_TOOLS
+    .filter((clientTool) => clientTool.name !== "request_user_permission")
+    .map((clientTool) => {
     return new FunctionTool({
       name: clientTool.name,
       description: clientTool.description || "",
@@ -676,10 +678,6 @@ export function createADKAgent(
       },
     });
   });
-
-  const hitlTool = adkClientTools.find(
-    (t) => t.name === "request_user_permission",
-  )!;
 
   const clientDuckDbTool = adkClientTools.find(
     (t) => t.name === "run_client_duckdb_query",
@@ -1708,7 +1706,7 @@ export function createADKAgent(
       ...(specialistThinking ? { thinkingConfig: specialistThinking } : {}),
       maxOutputTokens: 2048,
     },
-    tools: [mapboxMcpToolset, hitlTool],
+    tools: [mapboxMcpToolset],
     beforeModelCallback: createAgentBeforeModelCallback("mapbox_agent"),
     beforeToolCallback: toolGuardrailCallback,
     afterToolCallback: spatialInterceptCallback,
@@ -1726,7 +1724,7 @@ export function createADKAgent(
       ...(specialistThinking ? { thinkingConfig: specialistThinking } : {}),
       maxOutputTokens: 2048,
     },
-    tools: [playgroundMcpToolset, hitlTool],
+    tools: [playgroundMcpToolset],
     beforeModelCallback: createAgentBeforeModelCallback("playground_agent"),
     beforeToolCallback: toolGuardrailCallback,
     afterToolCallback: spatialInterceptCallback,
@@ -1749,7 +1747,6 @@ export function createADKAgent(
       ...(clientDuckDbTool ? [clientDuckDbTool] : []),
       ...(styleLayerTool ? [styleLayerTool] : []),
       ...(clearStyleTool ? [clearStyleTool] : []),
-      hitlTool,
     ],
     beforeModelCallback: createAgentBeforeModelCallback("duckdb_agent"),
     beforeToolCallback: toolGuardrailCallback,

@@ -108,7 +108,7 @@ export const DRAWING_TOOLS: ClientToolDefinition[] = [
   {
     type: "function",
     name: "map_delete_geometry",
-    description: "Activate geometry deletion mode. Allows the user to select and delete shapes. CRITICAL: This is a DESTRUCTIVE action. You MUST call `request_user_permission` tool FIRST to get explicit user consent before returning this tool. Do NOT call this tool without user permission.",
+    description: "Activate geometry deletion mode. Allows the user to select and delete shapes. Call this tool directly — the runtime automatically pauses and prompts the user for confirmation before executing.",
     parameters: { type: "object", properties: {}, additionalProperties: false },
     strict: true
   },

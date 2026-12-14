@@ -4,21 +4,16 @@ import { ShieldAlert, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { isNegativePermissionOption } from "@/lib/permissionUtils";
 
 export const PermissionModal: React.FC = () => {
-  const { permissionRequest, clearPermissionRequest, sendMessage, isLoading } = useChatStore();
+  const { permissionRequest, clearPermissionRequest, respondToPermission, isLoading } =
+    useChatStore();
 
   if (!permissionRequest) return null;
 
   const handleOptionClick = (option: string) => {
-    const forTool = permissionRequest.for_tool || "";
-    clearPermissionRequest();
-    // Prefix with metadata so the server knows this is a permission response
-    // and can set the grant flag for the correct guarded tool
-    const prefixedMessage = forTool
-      ? `[PERMISSION_RESPONSE:${forTool}] ${option}`
-      : option;
-    sendMessage(prefixedMessage);
+    void respondToPermission(option, permissionRequest);
   };
 
   const handleCancel = () => {
@@ -30,13 +25,21 @@ export const PermissionModal: React.FC = () => {
       <div className="bg-card border border-border/40 shadow-lg rounded-lg w-[calc(100%-1.5rem)] flex flex-col overflow-hidden animate-in slide-in-from-bottom-4 duration-300">
         {/* Header */}
         <div className="flex items-center justify-between px-3 py-2 border-b border-border/20 bg-muted/10">
-          <h3 className="font-medium text-sm flex items-center gap-1.5 text-foreground/90">
-            <ShieldAlert className="w-4 h-4 text-amber-500" />
-            {permissionRequest.title || "Permission Required"}
-          </h3>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0" />
+            <h3 className="font-medium text-sm text-foreground/90 truncate">
+              {permissionRequest.title || "Permission Required"}
+            </h3>
+            {permissionRequest.for_tool && (
+              <code className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-muted/60 text-muted-foreground border border-border/40 shrink-0">
+                {permissionRequest.for_tool}
+              </code>
+            )}
+          </div>
           <button
             onClick={handleCancel}
-            className="p-1 rounded hover:bg-foreground/10 transition-colors text-muted-foreground"
+            title="Minimize to chat"
+            className="p-1 rounded hover:bg-foreground/10 transition-colors text-muted-foreground shrink-0"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -85,14 +88,14 @@ export const PermissionModal: React.FC = () => {
         {/* Action buttons */}
         <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-border/20 bg-muted/5">
           {permissionRequest.options?.map((option, idx) => {
-            const isNegative = /no|cancel|deny|reject/i.test(option);
+            const isNegative = isNegativePermissionOption(option, permissionRequest);
             return (
               <button
                 key={idx}
                 disabled={isLoading}
                 onClick={() => handleOptionClick(option)}
                 className={cn(
-                  "px-3 py-1.5 text-xs font-medium rounded transition-all duration-150 border",
+                  "px-3 py-1.5 text-xs font-medium rounded transition-all duration-150 border cursor-pointer",
                   isNegative
                     ? "bg-transparent text-muted-foreground border-border/30 hover:bg-muted/30"
                     : "bg-primary/10 text-primary border-primary/20 hover:bg-primary hover:text-primary-foreground",
@@ -108,4 +111,3 @@ export const PermissionModal: React.FC = () => {
     </div>
   );
 };
-

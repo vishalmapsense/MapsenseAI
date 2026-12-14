@@ -14,9 +14,13 @@ import {
   AgentFailureTrace,
   ChatMessage,
   MapActionTrace,
+  PermissionRequestPayload,
+  PermissionResolutionSummary,
   QueryResultData,
+  ToolConfirmationResponsePayload,
   TurnTraceStatus,
 } from "@/types/mcp.types";
+import { isNegativePermissionOption } from "@/lib/permissionUtils";
 import { toast } from "sonner";
 import { useMapStore } from "./useMapStore";
 import { executeClientCommands, type CommandResult } from "@/lib/mapExecutor";
@@ -220,6 +224,10 @@ interface ChatState {
   selectedFilesForChat: string[];
 
   sendMessage: (text: string) => Promise<void>;
+  respondToPermission: (
+    option: string,
+    targetRequest?: PermissionRequestPayload,
+  ) => Promise<void>;
   editAndResendMessage: (messageId: string, newText: string) => Promise<void>;
   clearMessages: () => void;
   clearError: () => void;
@@ -246,7 +254,7 @@ interface ChatState {
   removeSelectedFile: (path: string) => void;
   clearSelectedFiles: () => void;
 
-  permissionRequest: { title: string; message: string; options: string[]; for_tool?: string } | null;
+  permissionRequest: PermissionRequestPayload | null;
   clearPermissionRequest: () => void;
   reloadWorkspaceForAccountChange: () => Promise<void>;
 
@@ -301,6 +309,530 @@ export const useChatStore = create<ChatState>((set, get) => {
         : newSessions[sessionIndex].title,
     };
     return { sessions: newSessions };
+  };
+
+  const dispatchChatTurn = async (
+    text: string,
+    turnOptions?: {
+      isPermissionResponse?: boolean;
+      toolConfirmationResponse?: ToolConfirmationResponsePayload;
+    },
+  ) => {
+    const auth = useAuthStore.getState();
+    if (!auth.user) {
+      auth.setAuthModalOpen(true);
+      return;
+    }
+    if (guardReadOnlyImpersonation()) return;
+
+    const currentState = get();
+    if (!text.trim() || currentState.isLoading) return;
+
+    if (currentState.activeSessionId?.startsWith("shared-")) {
+      toast.error("You are not allowed to do that. Shared sessions are read-only.");
+      return;
+    }
+
+    const modelSettings = useModelSettingsStore.getState();
+    const precheckModel = modelSettings.getSelectedModel();
+    if (!precheckModel) {
+      toast.error("No model selected");
+      return;
+    }
+    const precheckApiKey = modelSettings.getApiKeyForModel(precheckModel);
+    if (precheckModel.requiresApiKey && !precheckApiKey) {
+      modelSettings.openApiKeySetup(precheckModel.provider);
+      return;
+    }
+
+    // Ensure we have location before sending if possible (wait max 3 seconds)
+    if (!currentState.userLocation) {
+      await get().initUserLocation();
+    }
+
+    // If no active session, create one
+    if (!get().activeSessionId) {
+      get().createNewSession();
+    }
+    if (!text.trim() || get().isLoading) return;
+
+    // Auto-open chat and un-minimize when sending
+    set((state) => syncSession({ ...state, isChatOpen: true, isChatMinimized: false }));
+
+    // Clear any open permission modal if user sends a fresh typed message
+    if (!turnOptions?.isPermissionResponse && get().permissionRequest) {
+      set({ permissionRequest: null });
+    }
+
+    // Add user message immediately
+    const userMessage: ChatMessage = {
+      id: generateId(),
+      role: "user",
+      content: text.trim(),
+      timestamp: Date.now(),
+      ...(turnOptions?.isPermissionResponse ? { isPermissionResponse: true } : {}),
+    };
+
+    // Add loading assistant placeholder
+    const loadingMessage: ChatMessage = {
+      id: generateId(),
+      role: "assistant",
+      content: "",
+      timestamp: Date.now(),
+      isLoading: true,
+    };
+
+    set((state) => {
+      const newState = {
+        ...state,
+        messages: [...state.messages, userMessage, loadingMessage],
+        isLoading: true,
+        error: null,
+      };
+      return { ...newState, ...syncSession(newState) };
+    });
+
+    try {
+      const { getSelectedModel, getApiKeyForModel, openApiKeySetup } = useModelSettingsStore.getState();
+      const model = getSelectedModel();
+      if (!model) throw new Error("No model selected");
+
+      const apiKey = getApiKeyForModel(model);
+      if (model.requiresApiKey && !apiKey) {
+        openApiKeySetup(model.provider);
+        set({ isLoading: false });
+        return;
+      }
+
+      // Extract active layer summaries if map features are present and not already attached
+      const mapStoreFeatures = useMapStore.getState().mapFeatures;
+      let activeLayerContext = "";
+      if (mapStoreFeatures && mapStoreFeatures.length > 0) {
+        const summaries = mapStoreFeatures
+          .map((featObj: any, idx: number) => {
+            if (!featObj) return null;
+            const features = Array.isArray(featObj.features)
+              ? featObj.features
+              : featObj.type === "Feature"
+              ? [featObj]
+              : [];
+            const count = features.length;
+            if (count === 0) return null;
+
+            const sampleFeat = features[0];
+            const p = sampleFeat?.properties || {};
+            const name = p.name || p.title || p.instruction || p.layerId || `Layer ${idx + 1}`;
+
+            // Inspect up to 10 features to discover columns, sample values, and types
+            const sampleSlice = features.slice(0, 10);
+            const allKeys = new Set<string>();
+            sampleSlice.forEach((f: any) => {
+              if (f?.properties) {
+                Object.keys(f.properties).forEach((k) => {
+                  if (!k.startsWith("_")) allKeys.add(k);
+                });
+              }
+            });
+
+            const colSummaries: string[] = [];
+            Array.from(allKeys).slice(0, 12).forEach((col) => {
+              const vals = sampleSlice
+                .map((f: any) => f?.properties?.[col])
+                .filter((v: any) => v !== undefined && v !== null);
+              if (vals.length === 0) {
+                colSummaries.push(col);
+                return;
+              }
+              const isNumeric = vals.every((v: any) => typeof v === "number" || (!isNaN(Number(v)) && typeof v === "string" && v.trim() !== ""));
+              if (isNumeric) {
+                const nums = vals.map(Number);
+                const min = Math.min(...nums);
+                const max = Math.max(...nums);
+                colSummaries.push(`${col} (num: ${min}..${max})`);
+              } else {
+                const distinct = Array.from(
+                  new Set(
+                    vals.map((v: any) => {
+                      const str = String(v);
+                      return str.length > 40 ? `${str.slice(0, 37)}...` : str;
+                    }),
+                  ),
+                ).slice(0, 3);
+                colSummaries.push(`${col} (${distinct.join(", ")})`);
+              }
+            });
+
+            return `- Layer Index ${idx}: "${name}" | ${count} features | Columns: [${colSummaries.join(", ")}]`;
+          })
+          .filter(Boolean);
+
+        if (summaries.length > 0) {
+          activeLayerContext = `\n\n[ACTIVE_MAP_LAYERS]\nLayers currently displayed on the map:\n${summaries.join("\n")}\nTo style or color any layer, call client tool 'map_style_layer' with layerIndex and style: { type: 'category'|'gradient'|'solid', field: '<col>', valueGroups?: { 'Group': ['Val1', 'Val2'] }, rules?: [...], palette?: 'rainbow'|'traffic'|'ocean'|'heatmap'|'viridis'|'sunset' }.\n[/ACTIVE_MAP_LAYERS]`;
+        }
+      }
+
+      const rawHistory = get()
+        .messages.filter((m) => !m.isLoading);
+      const conversationHistory = rawHistory.map((m, idx) => {
+        if (
+          idx === rawHistory.length - 1 &&
+          m.role === "user" &&
+          activeLayerContext &&
+          !m.content.includes("[ACTIVE_MAP_LAYERS]") &&
+          !m.content.includes("[SELECTED_MAP_LAYERS]") &&
+          !m.content.includes("[ATTACHED_BOUNDARY_CONTEXT]")
+        ) {
+          return { role: m.role, content: m.content + activeLayerContext };
+        }
+        return { role: m.role, content: m.content };
+      });
+
+      const finalData = await streamAdkChat({
+        payload: {
+          messages: conversationHistory,
+          sessionId: get().activeSessionId,
+          modelId: model.id,
+          provider: model.provider,
+          apiKey,
+          userLocation: get().userLocation,
+          mapViewState: useMapStore.getState().mapViewState,
+          baseMap: useMapStore.getState().baseMap,
+          ...(turnOptions?.toolConfirmationResponse
+            ? { toolConfirmationResponse: turnOptions.toolConfirmationResponse }
+            : {}),
+        },
+        defaultHttpError: "Failed to get response from AI",
+        onHttpErrorToast: (apiError) => toast.error(`Error: ${apiError}`),
+        onStatus: (message) => {
+          set((state) => {
+            const newState = {
+              ...state,
+              messages: state.messages.map((m) =>
+                m.id === loadingMessage.id
+                  ? { ...m, statusMessage: message }
+                  : m
+              ),
+            };
+            return { ...newState, ...syncSession(newState) };
+          });
+        },
+        onStream: (chunk) => {
+          set((state) => {
+            const newState = {
+              ...state,
+              messages: state.messages.map((m) =>
+                m.id === loadingMessage.id
+                  ? { ...m, content: m.content + chunk }
+                  : m
+              ),
+            };
+            return { ...newState, ...syncSession(newState) };
+          });
+        },
+        onAgentEvent: (evt) => {
+          console.log("AGENT EVENT RECEIVED:", evt);
+          set((state) => {
+            const newState = {
+              ...state,
+              messages: state.messages.map((m) =>
+                m.id === loadingMessage.id
+                  ? { ...m, agentEvents: [...(m.agentEvents || []), evt] }
+                  : m
+              ),
+            };
+            return { ...newState, ...syncSession(newState) };
+          });
+        },
+      });
+
+      // Show agent-level errors as distinct toast notifications
+      if (finalData.errors && Array.isArray(finalData.errors) && finalData.errors.length > 0) {
+        for (const err of finalData.errors) {
+          toast.error(`Agent Error (${err.agent})`, {
+            description: err.message.length > 150 ? err.message.substring(0, 150) + "..." : err.message,
+            duration: 8000,
+          });
+        }
+        console.warn("⚠️ [ChatStore] Agent errors received:", finalData.errors);
+      } else {
+        toast.success("Received response");
+      }
+
+      console.log("💬 [ChatStore] Received finalData from server:", finalData);
+
+      let executionMessages: string[] = [];
+      let mapActions: MapActionTrace[] = [];
+      let mapErrors: AgentFailureTrace[] = [];
+
+      const permissionCmd = Array.isArray(finalData.clientToolCommands)
+        ? finalData.clientToolCommands.find((cmd: any) => cmd.type === "REQUEST_PERMISSION")
+        : undefined;
+      const incomingPermissionRequest: PermissionRequestPayload | undefined =
+        finalData.permissionRequest || permissionCmd?.payload;
+
+      // Execute client tool commands directly (zoom, rotate, etc.) and collect validation results
+      if (finalData.clientToolCommands && Array.isArray(finalData.clientToolCommands) && finalData.clientToolCommands.length > 0) {
+        if (incomingPermissionRequest) {
+          set({ permissionRequest: incomingPermissionRequest });
+          console.log("🛡️ [ChatStore] ADK confirmation requested — showing modal and recording permission details in chat.");
+        } else {
+          // No permission pending — execute all commands normally
+          const commandsToExecute = finalData.clientToolCommands.filter((cmd: any) => cmd.type !== "REQUEST_PERMISSION");
+
+          if (commandsToExecute.length > 0) {
+            console.log("🛠️ [ChatStore] Executing clientToolCommands:", commandsToExecute);
+            const execRes = await executeAndTrackMapCommands(
+              commandsToExecute,
+              get().activeSessionId,
+            );
+            executionMessages = execRes.executionMessages;
+            mapActions = execRes.mapActions;
+            mapErrors = execRes.mapErrors;
+          }
+        }
+      } else if (incomingPermissionRequest) {
+        set({ permissionRequest: incomingPermissionRequest });
+      }
+
+      // If server resolved a pending confirmation (e.g., via typed reply or auto-dismiss), sync prior message's permissionDetails
+      const serverResolution = finalData.permissionResolution as
+        | PermissionResolutionSummary
+        | undefined;
+      if (serverResolution) {
+        const resolvedAt = Date.now();
+        set((state) => ({
+          messages: state.messages.map((m) => {
+            if (!m.permissionDetails) return m;
+            const matchesId =
+              Boolean(serverResolution.confirmationId) &&
+              m.permissionDetails.confirmationId === serverResolution.confirmationId;
+            const matchesPending =
+              m.permissionDetails.status === "pending" &&
+              (!serverResolution.toolName ||
+                m.permissionDetails.for_tool === serverResolution.toolName);
+            if (!matchesId && !matchesPending) return m;
+            return {
+              ...m,
+              permissionDetails: {
+                ...m.permissionDetails,
+                status: serverResolution.confirmed ? "approved" : "declined",
+                selectedOption: serverResolution.selectedOption,
+                decidedAt: resolvedAt,
+              },
+            };
+          }),
+        }));
+      }
+
+      // Use finalData text, but fall back to whatever was streamed during processing
+      const loadingSnapshot = get().messages.find(m => m.id === loadingMessage.id);
+      const streamedContent = loadingSnapshot?.content || "";
+      let content = finalData.content?.text || streamedContent || "";
+
+      // Surface agent errors in the chat bubble if AI returned no text
+      if (!content.trim() && Array.isArray(finalData.errors) && finalData.errors.length > 0) {
+        content = finalData.errors
+          .map((err: any) => `⚠️ **${err.agent || "AI"}**: ${err.message || "Error"}`)
+          .join("\n\n");
+      }
+
+      // If we have map commands but no text, append/use execution summary
+      if (!content.trim() && executionMessages.length > 0) {
+        content = executionMessages.join("\n");
+      }
+
+      const serverFailureTraces: AgentFailureTrace[] = Array.isArray(finalData.failureTraces)
+        ? finalData.failureTraces
+        : [];
+      const combinedErrors: AgentFailureTrace[] = [...serverFailureTraces, ...mapErrors];
+      const finalTraceStatus: TurnTraceStatus =
+        finalData.traceStatus === "error" || (mapErrors.length > 0 && !mapActions.some((a) => a.success) && !content.trim())
+          ? "error"
+          : finalData.traceStatus === "partial_failure" || mapErrors.length > 0
+            ? "partial_failure"
+            : "success";
+
+      const assistantMessage: ChatMessage = {
+        id: loadingMessage.id,
+        role: "assistant",
+        content: content || "*(Task completed)*",
+        timestamp: Date.now(),
+        invocationId: finalData.invocationId,
+        toolCalls: finalData.toolCalls,
+        agentEvents: loadingSnapshot?.agentEvents,
+        usage: finalData.usage,
+        isLoading: false,
+        executionMessages: executionMessages.length > 0 ? executionMessages : undefined,
+        mapActions: mapActions.length > 0 ? mapActions : undefined,
+        errors: combinedErrors.length > 0 ? combinedErrors : undefined,
+        traceStatus: finalTraceStatus,
+        durationMs: finalData.durationMs,
+        modelId: finalData.modelId || model.id,
+        queryResults: finalData.queryResults || undefined,
+        ...(incomingPermissionRequest
+          ? {
+              permissionDetails: {
+                ...incomingPermissionRequest,
+                status: "pending" as const,
+                requestedAt: Date.now(),
+              },
+            }
+          : {}),
+      };
+
+      // Persist client-executed map actions (single batched call; 0 calls if no map actions ran)
+      if (mapActions.length > 0 || executionMessages.length > 0) {
+        void persistTurnClientTrace(get().activeSessionId, {
+          invocationId: finalData.invocationId,
+          clientRequestId: finalData.clientRequestId,
+          assistantMessageId: assistantMessage.id,
+          mapActions,
+          executionMessages,
+          modelId: finalData.modelId || model.id,
+          durationMs: finalData.durationMs,
+        });
+      }
+
+      // Push query results to the panel (client-only, NOT persisted)
+      if (finalData.queryResults && Array.isArray(finalData.queryResults) && finalData.queryResults.length > 0) {
+        console.log(`📊 [ChatStore] Received ${finalData.queryResults.length} DuckDB query result(s). Opening panel.`);
+        get().addQueryResults(finalData.queryResults);
+      }
+
+      set((state) => {
+        const updatedSessions = finalData.title
+          ? state.sessions.map((s) =>
+              s.id === state.activeSessionId ? { ...s, title: finalData.title } : s
+            )
+          : state.sessions;
+
+        const newState = {
+          ...state,
+          sessions: updatedSessions,
+          messages: state.messages.map((m) =>
+            m.id === loadingMessage.id ? assistantMessage : m
+          ),
+          isLoading: false,
+        };
+        return { ...newState, ...syncSession(newState) };
+      });
+    } catch (error) {
+      const streamErr = error as AdkStreamError;
+      const message = error instanceof Error ? error.message : "Failed to get response";
+
+      // If it wasn't already caught by the API key check or response.ok check, show generic error toast
+      if (!message.includes("API key missing") && !message.startsWith("Error:")) {
+         toast.error(message);
+      }
+
+      // Format the error nicely as Markdown
+      let formattedMarkdown = `### ⚠️ API Error\n\n`;
+      const jsonStartIndex = message.indexOf('[{');
+
+      if (jsonStartIndex !== -1) {
+        const mainMessage = message.substring(0, jsonStartIndex).trim();
+        formattedMarkdown += `**Message:** ${mainMessage}\n\n`;
+
+        try {
+          const jsonStr = message.substring(jsonStartIndex);
+          const parsedJson = JSON.parse(jsonStr);
+
+          formattedMarkdown += `#### Error Details\n\n`;
+
+          parsedJson.forEach((item: any) => {
+            if (item['@type'] === 'type.googleapis.com/google.rpc.QuotaFailure') {
+              formattedMarkdown += `**Quota Exceeded**\n`;
+              item.violations?.forEach((v: any) => {
+                formattedMarkdown += `- **Metric**: \`${v.quotaMetric}\`\n`;
+                formattedMarkdown += `- **Limit**: \`${v.quotaValue}\`\n`;
+                if (v.quotaDimensions?.model) {
+                  formattedMarkdown += `- **Model**: \`${v.quotaDimensions.model}\`\n`;
+                }
+              });
+              formattedMarkdown += `\n`;
+            } else if (item['@type'] === 'type.googleapis.com/google.rpc.RetryInfo') {
+               formattedMarkdown += `**Action:** Please retry in \`${item.retryDelay}\`.\n\n`;
+            } else if (item['@type'] === 'type.googleapis.com/google.rpc.Help') {
+               item.links?.forEach((l: any) => {
+                 formattedMarkdown += `[${l.description}](${l.url})\n\n`;
+               });
+            } else {
+               // Fallback for unknown details
+               formattedMarkdown += `\`\`\`json\n${JSON.stringify(item, null, 2)}\n\`\`\`\n\n`;
+            }
+          });
+        } catch(e) {
+          formattedMarkdown += `\`\`\`text\n${message.substring(jsonStartIndex)}\n\`\`\``;
+        }
+      } else {
+        formattedMarkdown += message;
+      }
+
+      const loadingSnapshot = get().messages.find((m) => m.id === loadingMessage.id);
+      const partialAgentEvents = loadingSnapshot?.agentEvents || [];
+      const clientFailure: AgentFailureTrace = {
+        id: `cfail_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        invocationId: streamErr?.invocationId,
+        agentName: "client",
+        phase: streamErr?.httpStatus ? "client_request" : "stream",
+        errorCode: streamErr?.httpStatus
+          ? `HTTP_${streamErr.httpStatus}`
+          : message.includes("API key missing")
+            ? "MISSING_API_KEY"
+            : "CLIENT_STREAM_ERROR",
+        message,
+        ...(streamErr?.httpStatus ? { httpStatus: streamErr.httpStatus } : {}),
+        recoverable: false,
+        timestamp: Date.now(),
+      };
+      const errorAgentEvent: AgentEventInfo = {
+        agentName: "client",
+        type: "error",
+        description: `❌ ${clientFailure.errorCode}: ${message.slice(0, 120)}`,
+        errorCode: clientFailure.errorCode,
+        errorMessage: message,
+        status: "error",
+        timestamp: clientFailure.timestamp,
+      };
+
+      // Replace loading with error message
+      const errorMessage: ChatMessage = {
+        id: loadingMessage.id,
+        role: "assistant",
+        content: formattedMarkdown,
+        timestamp: Date.now(),
+        invocationId: streamErr?.invocationId,
+        agentEvents: [...partialAgentEvents, errorAgentEvent],
+        errors: [clientFailure],
+        traceStatus: "error",
+        isLoading: false,
+      };
+
+      // Persist client failure trace only if server did not already save one
+      if (!streamErr?.traceSavedOnServer) {
+        void persistTurnClientTrace(get().activeSessionId, {
+          invocationId: streamErr?.invocationId,
+          clientRequestId: streamErr?.clientRequestId,
+          assistantMessageId: loadingMessage.id,
+          userMessage: { content: userMessage.content, timestamp: userMessage.timestamp },
+          assistantErrorContent: formattedMarkdown,
+          partialAgentEvents: [...partialAgentEvents, errorAgentEvent],
+          clientFailureTrace: clientFailure,
+        });
+      }
+
+      set((state) => {
+        const newState = {
+          ...state,
+          messages: state.messages.map((m) =>
+            m.id === loadingMessage.id ? errorMessage : m
+          ),
+          isLoading: false,
+          error: message,
+        };
+        return { ...newState, ...syncSession(newState) };
+      });
+    }
   };
 
   return {
@@ -431,468 +963,60 @@ export const useChatStore = create<ChatState>((set, get) => {
   toggleQueryPanel: () => set((state) => ({ isQueryPanelOpen: !state.isQueryPanelOpen })),
 
   sendMessage: async (text: string) => {
-    const auth = useAuthStore.getState();
-    if (!auth.user) {
-      auth.setAuthModalOpen(true);
-      return;
-    }
-    if (guardReadOnlyImpersonation()) return;
+    await dispatchChatTurn(text);
+  },
 
-    const currentState = get();
-    if (!text.trim() || currentState.isLoading) return;
+  respondToPermission: async (
+    option: string,
+    targetRequest?: PermissionRequestPayload,
+  ) => {
+    const state = get();
+    const req = targetRequest || state.permissionRequest;
+    if (!req || !option.trim() || state.isLoading) return;
 
-    if (currentState.activeSessionId?.startsWith("shared-")) {
-      toast.error("You are not allowed to do that. Shared sessions are read-only.");
-      return;
-    }
+    const confirmed = !isNegativePermissionOption(option, req);
+    const decidedAt = Date.now();
 
-    const modelSettings = useModelSettingsStore.getState();
-    const precheckModel = modelSettings.getSelectedModel();
-    if (!precheckModel) {
-      toast.error("No model selected");
-      return;
-    }
-    const precheckApiKey = modelSettings.getApiKeyForModel(precheckModel);
-    if (precheckModel.requiresApiKey && !precheckApiKey) {
-      modelSettings.openApiKeySetup(precheckModel.provider);
-      return;
-    }
-
-    // Ensure we have location before sending if possible (wait max 3 seconds)
-    if (!currentState.userLocation) {
-      await get().initUserLocation();
-    }
-
-    // If no active session, create one
-    if (!get().activeSessionId) {
-      get().createNewSession();
-    }
-    if (!text.trim() || get().isLoading) return;
-
-    // Auto-open chat and un-minimize when sending
-    set((state) => syncSession({ ...state, isChatOpen: true, isChatMinimized: false }));
-
-    // Add user message immediately
-    const userMessage: ChatMessage = {
-      id: generateId(),
-      role: "user",
-      content: text.trim(),
-      timestamp: Date.now(),
-    };
-
-    // Add loading assistant placeholder
-    const loadingMessage: ChatMessage = {
-      id: generateId(),
-      role: "assistant",
-      content: "",
-      timestamp: Date.now(),
-      isLoading: true,
-    };
-
-    set((state) => {
-      const newState = {
-        ...state,
-        messages: [...state.messages, userMessage, loadingMessage],
-        isLoading: true,
-        error: null,
+    set((s) => {
+      const updatedMessages = s.messages.map((m) => {
+        if (!m.permissionDetails) return m;
+        const matchesId =
+          Boolean(req.confirmationId) &&
+          m.permissionDetails.confirmationId === req.confirmationId;
+        const matchesPending =
+          !req.confirmationId &&
+          m.permissionDetails.status === "pending" &&
+          m.permissionDetails.for_tool === req.for_tool;
+        if (!matchesId && !matchesPending) return m;
+        return {
+          ...m,
+          permissionDetails: {
+            ...m.permissionDetails,
+            status: confirmed ? ("approved" as const) : ("declined" as const),
+            selectedOption: option,
+            decidedAt,
+          },
+        };
+      });
+      const nextState = {
+        ...s,
+        permissionRequest: null,
+        messages: updatedMessages,
       };
-      return { ...newState, ...syncSession(newState) };
+      return { ...nextState, ...syncSession(nextState) };
     });
 
-    try {
-      const { getSelectedModel, getApiKeyForModel, openApiKeySetup } = useModelSettingsStore.getState();
-      const model = getSelectedModel();
-      if (!model) throw new Error("No model selected");
-      
-      const apiKey = getApiKeyForModel(model);
-      if (model.requiresApiKey && !apiKey) {
-        openApiKeySetup(model.provider);
-        return;
-      }
-
-      // Extract active layer summaries if map features are present and not already attached
-      const mapStoreFeatures = useMapStore.getState().mapFeatures;
-      let activeLayerContext = "";
-      if (mapStoreFeatures && mapStoreFeatures.length > 0) {
-        const summaries = mapStoreFeatures
-          .map((featObj: any, idx: number) => {
-            if (!featObj) return null;
-            const features = Array.isArray(featObj.features)
-              ? featObj.features
-              : featObj.type === "Feature"
-              ? [featObj]
-              : [];
-            const count = features.length;
-            if (count === 0) return null;
-
-            const sampleFeat = features[0];
-            const p = sampleFeat?.properties || {};
-            const name = p.name || p.title || p.instruction || p.layerId || `Layer ${idx + 1}`;
-
-            // Inspect up to 10 features to discover columns, sample values, and types
-            const sampleSlice = features.slice(0, 10);
-            const allKeys = new Set<string>();
-            sampleSlice.forEach((f: any) => {
-              if (f?.properties) {
-                Object.keys(f.properties).forEach((k) => {
-                  if (!k.startsWith("_")) allKeys.add(k);
-                });
-              }
-            });
-
-            const colSummaries: string[] = [];
-            Array.from(allKeys).slice(0, 12).forEach((col) => {
-              const vals = sampleSlice
-                .map((f: any) => f?.properties?.[col])
-                .filter((v: any) => v !== undefined && v !== null);
-              if (vals.length === 0) {
-                colSummaries.push(col);
-                return;
-              }
-              const isNumeric = vals.every((v: any) => typeof v === "number" || (!isNaN(Number(v)) && typeof v === "string" && v.trim() !== ""));
-              if (isNumeric) {
-                const nums = vals.map(Number);
-                const min = Math.min(...nums);
-                const max = Math.max(...nums);
-                colSummaries.push(`${col} (num: ${min}..${max})`);
-              } else {
-                const distinct = Array.from(
-                  new Set(
-                    vals.map((v: any) => {
-                      const str = String(v);
-                      return str.length > 40 ? `${str.slice(0, 37)}...` : str;
-                    }),
-                  ),
-                ).slice(0, 3);
-                colSummaries.push(`${col} (${distinct.join(", ")})`);
-              }
-            });
-
-            return `- Layer Index ${idx}: "${name}" | ${count} features | Columns: [${colSummaries.join(", ")}]`;
-          })
-          .filter(Boolean);
-
-        if (summaries.length > 0) {
-          activeLayerContext = `\n\n[ACTIVE_MAP_LAYERS]\nLayers currently displayed on the map:\n${summaries.join("\n")}\nTo style or color any layer, call client tool 'map_style_layer' with layerIndex and style: { type: 'category'|'gradient'|'solid', field: '<col>', valueGroups?: { 'Group': ['Val1', 'Val2'] }, rules?: [...], palette?: 'rainbow'|'traffic'|'ocean'|'heatmap'|'viridis'|'sunset' }.\n[/ACTIVE_MAP_LAYERS]`;
-        }
-      }
-
-      const rawHistory = get()
-        .messages.filter((m) => !m.isLoading);
-      const conversationHistory = rawHistory.map((m, idx) => {
-        if (
-          idx === rawHistory.length - 1 &&
-          m.role === "user" &&
-          activeLayerContext &&
-          !m.content.includes("[ACTIVE_MAP_LAYERS]") &&
-          !m.content.includes("[SELECTED_MAP_LAYERS]") &&
-          !m.content.includes("[ATTACHED_BOUNDARY_CONTEXT]")
-        ) {
-          return { role: m.role, content: m.content + activeLayerContext };
-        }
-        return { role: m.role, content: m.content };
-      });
-      
-      const finalData = await streamAdkChat({
-        payload: {
-          messages: conversationHistory,
-          sessionId: get().activeSessionId,
-          modelId: model.id,
-          provider: model.provider,
-          apiKey,
-          userLocation: get().userLocation,
-          mapViewState: useMapStore.getState().mapViewState,
-          baseMap: useMapStore.getState().baseMap,
-        },
-        defaultHttpError: "Failed to get response from AI",
-        onHttpErrorToast: (apiError) => toast.error(`Error: ${apiError}`),
-        onStatus: (message) => {
-          set((state) => {
-            const newState = {
-              ...state,
-              messages: state.messages.map((m) =>
-                m.id === loadingMessage.id
-                  ? { ...m, statusMessage: message }
-                  : m
-              ),
-            };
-            return { ...newState, ...syncSession(newState) };
-          });
-        },
-        onStream: (chunk) => {
-          set((state) => {
-            const newState = {
-              ...state,
-              messages: state.messages.map((m) =>
-                m.id === loadingMessage.id
-                  ? { ...m, content: m.content + chunk }
-                  : m
-              ),
-            };
-            return { ...newState, ...syncSession(newState) };
-          });
-        },
-        onAgentEvent: (evt) => {
-          console.log("AGENT EVENT RECEIVED:", evt);
-          set((state) => {
-            const newState = {
-              ...state,
-              messages: state.messages.map((m) =>
-                m.id === loadingMessage.id
-                  ? { ...m, agentEvents: [...(m.agentEvents || []), evt] }
-                  : m
-              ),
-            };
-            return { ...newState, ...syncSession(newState) };
-          });
-        },
-      });
-
-      // Show agent-level errors as distinct toast notifications
-      if (finalData.errors && Array.isArray(finalData.errors) && finalData.errors.length > 0) {
-        for (const err of finalData.errors) {
-          toast.error(`Agent Error (${err.agent})`, {
-            description: err.message.length > 150 ? err.message.substring(0, 150) + "..." : err.message,
-            duration: 8000,
-          });
-        }
-        console.warn("⚠️ [ChatStore] Agent errors received:", finalData.errors);
-      } else {
-        toast.success("Received response");
-      }
-
-      console.log("💬 [ChatStore] Received finalData from server:", finalData);
-
-      let executionMessages: string[] = [];
-      let mapActions: MapActionTrace[] = [];
-      let mapErrors: AgentFailureTrace[] = [];
-
-      // Execute client tool commands directly (zoom, rotate, etc.) and collect validation results
-      if (finalData.clientToolCommands && Array.isArray(finalData.clientToolCommands) && finalData.clientToolCommands.length > 0) {
-        // INTERCEPT REQUEST_PERMISSION
-        const permissionCmd = finalData.clientToolCommands.find((cmd: any) => cmd.type === "REQUEST_PERMISSION");
-        if (permissionCmd && permissionCmd.payload) {
-            set({ permissionRequest: permissionCmd.payload });
-            // CRITICAL: When permission is pending, do NOT execute ANY other commands.
-            // They will be re-generated by the agent on the next turn after user responds.
-            console.log("🛡️ [ChatStore] Permission pending — holding back all other commands until user responds.");
-        } else {
-          // No permission pending — execute all commands normally
-          const commandsToExecute = finalData.clientToolCommands.filter((cmd: any) => cmd.type !== "REQUEST_PERMISSION");
-
-          if (commandsToExecute.length > 0) {
-            console.log("🛠️ [ChatStore] Executing clientToolCommands:", commandsToExecute);
-            const execRes = await executeAndTrackMapCommands(
-              commandsToExecute,
-              get().activeSessionId,
-            );
-            executionMessages = execRes.executionMessages;
-            mapActions = execRes.mapActions;
-            mapErrors = execRes.mapErrors;
-          }
-        }
-      }
-
-      // Use finalData text, but fall back to whatever was streamed during processing
-      const loadingSnapshot = get().messages.find(m => m.id === loadingMessage.id);
-      const streamedContent = loadingSnapshot?.content || "";
-      let content = finalData.content?.text || streamedContent || "";
-
-      // Surface agent errors in the chat bubble if AI returned no text
-      if (!content.trim() && Array.isArray(finalData.errors) && finalData.errors.length > 0) {
-        content = finalData.errors
-          .map((err: any) => `⚠️ **${err.agent || "AI"}**: ${err.message || "Error"}`)
-          .join("\n\n");
-      }
-
-      // If we have map commands but no text, append/use execution summary
-      if (!content.trim() && executionMessages.length > 0) {
-        content = executionMessages.join("\n");
-      }
-
-      const serverFailureTraces: AgentFailureTrace[] = Array.isArray(finalData.failureTraces)
-        ? finalData.failureTraces
-        : [];
-      const combinedErrors: AgentFailureTrace[] = [...serverFailureTraces, ...mapErrors];
-      const finalTraceStatus: TurnTraceStatus =
-        finalData.traceStatus === "error" || (mapErrors.length > 0 && !mapActions.some((a) => a.success) && !content.trim())
-          ? "error"
-          : finalData.traceStatus === "partial_failure" || mapErrors.length > 0
-            ? "partial_failure"
-            : "success";
-
-      const assistantMessage: ChatMessage = {
-        id: loadingMessage.id,
-        role: "assistant",
-        content: content || "*(Task completed)*",
-        timestamp: Date.now(),
-        invocationId: finalData.invocationId,
-        toolCalls: finalData.toolCalls,
-        agentEvents: loadingSnapshot?.agentEvents,
-        usage: finalData.usage,
-        isLoading: false,
-        executionMessages: executionMessages.length > 0 ? executionMessages : undefined,
-        mapActions: mapActions.length > 0 ? mapActions : undefined,
-        errors: combinedErrors.length > 0 ? combinedErrors : undefined,
-        traceStatus: finalTraceStatus,
-        durationMs: finalData.durationMs,
-        modelId: finalData.modelId || model.id,
-        queryResults: finalData.queryResults || undefined,
-      };
-
-      // Persist client-executed map actions (single batched call; 0 calls if no map actions ran)
-      if (mapActions.length > 0 || executionMessages.length > 0) {
-        void persistTurnClientTrace(get().activeSessionId, {
-          invocationId: finalData.invocationId,
-          clientRequestId: finalData.clientRequestId,
-          assistantMessageId: assistantMessage.id,
-          mapActions,
-          executionMessages,
-          modelId: finalData.modelId || model.id,
-          durationMs: finalData.durationMs,
-        });
-      }
-
-      // Push query results to the panel (client-only, NOT persisted)
-      if (finalData.queryResults && Array.isArray(finalData.queryResults) && finalData.queryResults.length > 0) {
-        console.log(`📊 [ChatStore] Received ${finalData.queryResults.length} DuckDB query result(s). Opening panel.`);
-        get().addQueryResults(finalData.queryResults);
-      }
-
-      set((state) => {
-        const updatedSessions = finalData.title
-          ? state.sessions.map((s) =>
-              s.id === state.activeSessionId ? { ...s, title: finalData.title } : s
-            )
-          : state.sessions;
-
-        const newState = {
-          ...state,
-          sessions: updatedSessions,
-          messages: state.messages.map((m) =>
-            m.id === loadingMessage.id ? assistantMessage : m
-          ),
-          isLoading: false,
-        };
-        return { ...newState, ...syncSession(newState) };
-      });
-    } catch (error) {
-      const streamErr = error as AdkStreamError;
-      const message = error instanceof Error ? error.message : "Failed to get response";
-      
-      // If it wasn't already caught by the API key check or response.ok check, show generic error toast
-      if (!message.includes("API key missing") && !message.startsWith("Error:")) {
-         toast.error(message);
-      }
-
-      // Format the error nicely as Markdown
-      let formattedMarkdown = `### ⚠️ API Error\n\n`;
-      const jsonStartIndex = message.indexOf('[{');
-      
-      if (jsonStartIndex !== -1) {
-        const mainMessage = message.substring(0, jsonStartIndex).trim();
-        formattedMarkdown += `**Message:** ${mainMessage}\n\n`;
-        
-        try {
-          const jsonStr = message.substring(jsonStartIndex);
-          const parsedJson = JSON.parse(jsonStr);
-          
-          formattedMarkdown += `#### Error Details\n\n`;
-          
-          parsedJson.forEach((item: any) => {
-            if (item['@type'] === 'type.googleapis.com/google.rpc.QuotaFailure') {
-              formattedMarkdown += `**Quota Exceeded**\n`;
-              item.violations?.forEach((v: any) => {
-                formattedMarkdown += `- **Metric**: \`${v.quotaMetric}\`\n`;
-                formattedMarkdown += `- **Limit**: \`${v.quotaValue}\`\n`;
-                if (v.quotaDimensions?.model) {
-                  formattedMarkdown += `- **Model**: \`${v.quotaDimensions.model}\`\n`;
-                }
-              });
-              formattedMarkdown += `\n`;
-            } else if (item['@type'] === 'type.googleapis.com/google.rpc.RetryInfo') {
-               formattedMarkdown += `**Action:** Please retry in \`${item.retryDelay}\`.\n\n`;
-            } else if (item['@type'] === 'type.googleapis.com/google.rpc.Help') {
-               item.links?.forEach((l: any) => {
-                 formattedMarkdown += `[${l.description}](${l.url})\n\n`;
-               });
-            } else {
-               // Fallback for unknown details
-               formattedMarkdown += `\`\`\`json\n${JSON.stringify(item, null, 2)}\n\`\`\`\n\n`;
-            }
-          });
-        } catch(e) {
-          formattedMarkdown += `\`\`\`text\n${message.substring(jsonStartIndex)}\n\`\`\``;
-        }
-      } else {
-        formattedMarkdown += message;
-      }
-
-      const loadingSnapshot = get().messages.find((m) => m.id === loadingMessage.id);
-      const partialAgentEvents = loadingSnapshot?.agentEvents || [];
-      const clientFailure: AgentFailureTrace = {
-        id: `cfail_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        invocationId: streamErr?.invocationId,
-        agentName: "client",
-        phase: streamErr?.httpStatus ? "client_request" : "stream",
-        errorCode: streamErr?.httpStatus
-          ? `HTTP_${streamErr.httpStatus}`
-          : message.includes("API key missing")
-            ? "MISSING_API_KEY"
-            : "CLIENT_STREAM_ERROR",
-        message,
-        ...(streamErr?.httpStatus ? { httpStatus: streamErr.httpStatus } : {}),
-        recoverable: false,
-        timestamp: Date.now(),
-      };
-      const errorAgentEvent: AgentEventInfo = {
-        agentName: "client",
-        type: "error",
-        description: `❌ ${clientFailure.errorCode}: ${message.slice(0, 120)}`,
-        errorCode: clientFailure.errorCode,
-        errorMessage: message,
-        status: "error",
-        timestamp: clientFailure.timestamp,
-      };
-
-      // Replace loading with error message
-      const errorMessage: ChatMessage = {
-        id: loadingMessage.id,
-        role: "assistant",
-        content: formattedMarkdown,
-        timestamp: Date.now(),
-        invocationId: streamErr?.invocationId,
-        agentEvents: [...partialAgentEvents, errorAgentEvent],
-        errors: [clientFailure],
-        traceStatus: "error",
-        isLoading: false,
-      };
-
-      // Persist client failure trace only if server did not already save one
-      if (!streamErr?.traceSavedOnServer) {
-        void persistTurnClientTrace(get().activeSessionId, {
-          invocationId: streamErr?.invocationId,
-          clientRequestId: streamErr?.clientRequestId,
-          assistantMessageId: loadingMessage.id,
-          userMessage: { content: userMessage.content, timestamp: userMessage.timestamp },
-          assistantErrorContent: formattedMarkdown,
-          partialAgentEvents: [...partialAgentEvents, errorAgentEvent],
-          clientFailureTrace: clientFailure,
-        });
-      }
-
-      set((state) => {
-        const newState = {
-          ...state,
-          messages: state.messages.map((m) =>
-            m.id === loadingMessage.id ? errorMessage : m
-          ),
-          isLoading: false,
-          error: message,
-        };
-        return { ...newState, ...syncSession(newState) };
-      });
-    }
+    await dispatchChatTurn(option, {
+      isPermissionResponse: true,
+      toolConfirmationResponse: {
+        confirmationId: req.confirmationId,
+        invocationId: req.invocationId,
+        toolName: req.for_tool,
+        confirmed,
+        selectedOption: option,
+        ...(req.args ? { payload: { args: req.args } } : {}),
+      },
+    });
   },
 
   editAndResendMessage: async (messageId: string, newText: string) => {
@@ -919,7 +1043,7 @@ export const useChatStore = create<ChatState>((set, get) => {
 
   clearMessages: () => set((state) => {
     const newSessionId = generateId();
-    const newState = { ...state, activeSessionId: newSessionId, messages: [], error: null };
+    const newState = { ...state, activeSessionId: newSessionId, messages: [], error: null, permissionRequest: null };
     return { ...newState, ...syncSession(newState) };
   }),
   clearError: () => set({ error: null }),
@@ -932,7 +1056,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     const session = state.sessions.find(s => s.id === id);
     if (!session) return;
     saveActiveSessionId(id);
-    set({ activeSessionId: id, messages: session.messages, error: null, isChatOpen: true, isChatMinimized: false });
+    set({ activeSessionId: id, messages: session.messages, error: null, permissionRequest: null, isChatOpen: true, isChatMinimized: false });
     // Load layers for this session and render on map
     fetchSessionLayers(id).then((layers) => {
       if (get().activeSessionId !== id) return;
@@ -970,6 +1094,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         activeSessionId: newSession.id,
         messages: [],
         error: null,
+        permissionRequest: null,
         isChatOpen: true,
         isChatMinimized: false,
         queryResultsPanel: [],
@@ -1098,6 +1223,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         isLoading: true, 
         activeSessionId: sessionId,
         messages: existingSession.messages,
+        permissionRequest: null,
         isChatOpen: true,
         isChatMinimized: false
       });
@@ -1122,7 +1248,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     }
 
     const toastId = toast.loading("Loading session...");
-    set({ isLoading: true, activeSessionId: sessionId });
+    set({ isLoading: true, activeSessionId: sessionId, permissionRequest: null });
     try {
       const auth = useAuthStore.getState();
       const dbUserId = auth.actingAs?.id || auth.user?.id || "";

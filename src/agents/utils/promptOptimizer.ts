@@ -300,7 +300,6 @@ const LOCUS_TOOLS = new Set([
   "map_fit_bounds",
   "map_fly_to",
   "map_clear_layers",
-  "request_user_permission",
   "transfer_to_agent",
 ]);
 
@@ -311,7 +310,6 @@ const STYLE_TOOLS = new Set([
   "map_toggle_3d",
   "map_fit_bounds",
   "run_client_duckdb_query",
-  "request_user_permission",
   "transfer_to_agent",
 ]);
 
@@ -332,7 +330,6 @@ const NAV_LAYER_TOOLS = new Set([
   "map_remove_marker",
   "map_move_marker",
   "map_add_geojson",
-  "request_user_permission",
   "transfer_to_agent",
 ]);
 

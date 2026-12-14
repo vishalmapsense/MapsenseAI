@@ -4,11 +4,20 @@ import type {
   ChatMessage,
   MapActionTrace,
   MCPToolCall,
+  PermissionMessageDetails,
+  PermissionRequestPayload,
+  PermissionResolutionSummary,
   TokenUsage,
   TurnTraceStatus,
   TurnTraceSummary,
 } from "@/types/mcp.types";
 import { cleanMessageContent, isInternalOrEmptyMessage } from "@/utils/messageCleaner";
+import {
+  ADK_REQUEST_CONFIRMATION_TOOL,
+  extractPermissionDetailsFromAdkCall,
+  getGuardedToolConfirmationMeta,
+  parseLegacyPermissionResponseText,
+} from "@/lib/permissionUtils";
 
 export type TraceEventKind =
   | "agent_trace"
@@ -30,6 +39,8 @@ export interface StoredAgentTracePayload {
   toolCalls: MCPToolCall[];
   usage?: TokenUsage;
   errors: AgentFailureTrace[];
+  permissionRequest?: PermissionRequestPayload;
+  permissionResolution?: PermissionResolutionSummary;
 }
 
 export interface StoredMapActionsPayload {
@@ -314,6 +325,10 @@ interface TurnAccumulator {
   tracePayload?: StoredAgentTracePayload;
   traceTimestamp?: number;
   mapActionsPayloads: StoredMapActionsPayload[];
+  confirmationResolution?: PermissionResolutionSummary & {
+    dismissed?: boolean;
+    decidedAt?: number;
+  };
   firstTimestamp: number;
   lastTimestamp: number;
 }
@@ -451,6 +466,67 @@ export function reconstructSessionHistory(rawEvents: any[]): ReconstructedSessio
     }
 
     if (event.author === "user") {
+      const confirmRespPart = Array.isArray(event?.content?.parts)
+        ? event.content.parts.find(
+            (p: any) =>
+              (p?.functionResponse?.name || p?.function_response?.name) ===
+              ADK_REQUEST_CONFIRMATION_TOOL,
+          )
+        : undefined;
+
+      if (confirmRespPart) {
+        const fr = confirmRespPart.functionResponse || confirmRespPart.function_response;
+        const resp = (fr?.response || {}) as Record<string, any>;
+        const payload = (resp.payload || {}) as Record<string, any>;
+        const confirmed = Boolean(resp.confirmed);
+        const dismissed = Boolean(payload.dismissed);
+        const toolName = typeof payload.toolName === "string" ? payload.toolName : undefined;
+        const meta = toolName ? getGuardedToolConfirmationMeta(toolName) : undefined;
+        const selectedOption = String(
+          payload.selectedOption ||
+            (dismissed
+              ? "Dismissed"
+              : confirmed
+                ? meta?.confirmOption || "Yes, proceed"
+                : meta?.declineOption || "No, cancel"),
+        );
+
+        const turnKey = invId || `turn_${++syntheticIdx}`;
+        const turn: TurnAccumulator = {
+          key: turnKey,
+          invocationId: invId,
+          adkEvents: [],
+          mapActionsPayloads: [],
+          confirmationResolution: {
+            confirmationId: String(fr?.id || ""),
+            ...(toolName ? { toolName } : {}),
+            confirmed,
+            dismissed,
+            selectedOption,
+            decidedAt: ts,
+          },
+          firstTimestamp: ts,
+          lastTimestamp: ts,
+          ...(!dismissed
+            ? {
+                userMessage: {
+                  id: event.id || `user_${ts}_${syntheticIdx}`,
+                  role: "user",
+                  content: selectedOption,
+                  timestamp: ts,
+                  invocationId: invId,
+                  isPermissionResponse: true,
+                },
+              }
+            : {}),
+        };
+        turns.push(turn);
+        if (invId) turnByInvocationId.set(invId, turn);
+        currentTurn = turn;
+        continue;
+      }
+
+      const legacyPerm = parseLegacyPermissionResponseText(rawText);
       const cleaned = cleanMessageContent(rawText);
       if (!cleaned || isInternalOrEmptyMessage("user", rawText)) {
         // Internal retry prompts still belong to the active turn for trace correlation
@@ -469,7 +545,17 @@ export function reconstructSessionHistory(rawEvents: any[]): ReconstructedSessio
           content: cleaned,
           timestamp: ts,
           invocationId: invId,
+          ...(legacyPerm ? { isPermissionResponse: true } : {}),
         };
+        if (legacyPerm) {
+          existingSameInv.confirmationResolution = {
+            confirmationId: "",
+            toolName: legacyPerm.toolName,
+            confirmed: legacyPerm.confirmed,
+            selectedOption: legacyPerm.option,
+            decidedAt: ts,
+          };
+        }
         existingSameInv.firstTimestamp = Math.min(existingSameInv.firstTimestamp, ts);
         currentTurn = existingSameInv;
       } else {
@@ -479,6 +565,17 @@ export function reconstructSessionHistory(rawEvents: any[]): ReconstructedSessio
           invocationId: invId,
           adkEvents: [],
           mapActionsPayloads: [],
+          ...(legacyPerm
+            ? {
+                confirmationResolution: {
+                  confirmationId: "",
+                  toolName: legacyPerm.toolName,
+                  confirmed: legacyPerm.confirmed,
+                  selectedOption: legacyPerm.option,
+                  decidedAt: ts,
+                },
+              }
+            : {}),
           firstTimestamp: ts,
           lastTimestamp: ts,
           userMessage: {
@@ -487,6 +584,7 @@ export function reconstructSessionHistory(rawEvents: any[]): ReconstructedSessio
             content: cleaned,
             timestamp: ts,
             invocationId: invId,
+            ...(legacyPerm ? { isPermissionResponse: true } : {}),
           },
         };
         turns.push(turn);
@@ -511,11 +609,40 @@ export function reconstructSessionHistory(rawEvents: any[]): ReconstructedSessio
   const allFailureTraces: AgentFailureTrace[] = [];
 
   for (const turn of turns) {
+    // Apply any confirmation resolution (from user functionResponse, legacy tag, or tracePayload)
+    // onto the matching prior assistant message's permissionDetails
+    const resolution = turn.confirmationResolution || turn.tracePayload?.permissionResolution;
+    if (resolution) {
+      for (let mIdx = messages.length - 1; mIdx >= 0; mIdx--) {
+        const msg = messages[mIdx];
+        if (msg.role !== "assistant" || !msg.permissionDetails) continue;
+        const matchesById =
+          Boolean(resolution.confirmationId) &&
+          msg.permissionDetails.confirmationId === resolution.confirmationId;
+        const matchesPending =
+          msg.permissionDetails.status === "pending" &&
+          (!resolution.toolName || msg.permissionDetails.for_tool === resolution.toolName);
+        if (matchesById || matchesPending) {
+          msg.permissionDetails = {
+            ...msg.permissionDetails,
+            status: (resolution as any).dismissed
+              ? "dismissed"
+              : resolution.confirmed
+                ? "approved"
+                : "declined",
+            selectedOption: resolution.selectedOption,
+            decidedAt: (resolution as any).decidedAt || turn.firstTimestamp,
+          };
+          break;
+        }
+      }
+    }
+
     if (turn.userMessage) {
       messages.push(turn.userMessage);
     }
 
-    // Build agentEvents, toolCalls, usage, errors, and assistant text
+    // Build agentEvents, toolCalls, usage, errors, permissionDetails, and assistant text
     let agentEvents: AgentEventInfo[] = [];
     let toolCalls: MCPToolCall[] = [];
     let usage: TokenUsage | undefined;
@@ -524,16 +651,43 @@ export function reconstructSessionHistory(rawEvents: any[]): ReconstructedSessio
     let traceStatus: TurnTraceStatus = "success";
     let modelId: string | undefined;
     let durationMs: number | undefined;
+    let turnPermissionRequest: PermissionRequestPayload | undefined =
+      turn.tracePayload?.permissionRequest;
 
     if (turn.tracePayload) {
       agentEvents = [...(turn.tracePayload.agentEvents || [])];
-      toolCalls = [...(turn.tracePayload.toolCalls || [])];
+      toolCalls = [...(turn.tracePayload.toolCalls || [])].filter(
+        (tc) => tc.toolName !== ADK_REQUEST_CONFIRMATION_TOOL,
+      );
       usage = turn.tracePayload.usage;
       errors = [...(turn.tracePayload.errors || [])];
       traceStatus = turn.tracePayload.status || (errors.length > 0 ? "error" : "success");
       modelId = turn.tracePayload.modelId;
       durationMs = turn.tracePayload.durationMs;
       assistantText = cleanMessageContent(turn.tracePayload.assistantText || "");
+
+      // Backward compatibility: reconstruct permissionDetails for older sessions that used `request_user_permission`
+      if (!turnPermissionRequest) {
+        const legacyReqCall = toolCalls.find((tc) => tc.toolName === "request_user_permission");
+        if (legacyReqCall?.arguments && typeof legacyReqCall.arguments === "object") {
+          const a = legacyReqCall.arguments as Record<string, any>;
+          const forTool = String(a.for_tool || "map_action");
+          const meta = getGuardedToolConfirmationMeta(forTool);
+          turnPermissionRequest = {
+            confirmationId: `legacy_${turn.invocationId || turn.key}`,
+            ...(turn.invocationId ? { invocationId: turn.invocationId } : {}),
+            for_tool: forTool,
+            title: String(a.title || meta.title),
+            message: String(a.message || meta.message),
+            options: Array.isArray(a.options) ? a.options.map(String) : meta.options,
+            confirmOption: meta.confirmOption,
+            declineOption: meta.declineOption,
+          };
+          if (assistantText === "Applied 1 map update action on your map.") {
+            assistantText = `Confirmation required before executing \`${forTool}\`.`;
+          }
+        }
+      }
     } else if (turn.adkEvents.length > 0) {
       // Legacy reconstruction directly from ADK events
       const textChunks: string[] = [];
@@ -555,26 +709,57 @@ export function reconstructSessionHistory(rawEvents: any[]): ReconstructedSessio
           for (const part of evt.content.parts) {
             if (part?.functionCall) {
               const call = part.functionCall;
-              agentEvents.push({
-                agentName,
-                type: "tool_call",
-                description: `🛠️ Called tool \`${call.name}\``,
-                toolName: call.name,
-                timestamp: evtTs,
-                argsSummary: summarizeToolArgs(call.args),
-              });
-              toolCalls.push({
-                toolName: call.name,
-                arguments: (summarizeTraceValue(call.args || {}, 0) as Record<string, unknown>) || {},
-                result: null,
-              });
+              if (call.name === ADK_REQUEST_CONFIRMATION_TOOL) {
+                turnPermissionRequest = extractPermissionDetailsFromAdkCall(
+                  call,
+                  turn.invocationId,
+                );
+                agentEvents.push({
+                  agentName,
+                  type: "info",
+                  description: `🛡️ Confirmation required for \`${turnPermissionRequest.for_tool}\``,
+                  toolName: turnPermissionRequest.for_tool,
+                  timestamp: evtTs,
+                });
+              } else {
+                agentEvents.push({
+                  agentName,
+                  type: "tool_call",
+                  description: `🛠️ Called tool \`${call.name}\``,
+                  toolName: call.name,
+                  timestamp: evtTs,
+                  argsSummary: summarizeToolArgs(call.args),
+                });
+                toolCalls.push({
+                  toolName: call.name,
+                  arguments: (summarizeTraceValue(call.args || {}, 0) as Record<string, unknown>) || {},
+                  result: null,
+                });
+              }
             }
 
             if (part?.functionResponse) {
               const res = part.functionResponse;
-              const match = toolCalls.find((t) => t.toolName === res.name && t.result === null);
+              let match = toolCalls.find((t) => t.toolName === res.name && t.result === null);
               if (match) {
                 match.result = summarizeTraceValue(res.response, 0);
+              } else if (res.name && res.name !== ADK_REQUEST_CONFIRMATION_TOOL) {
+                match = {
+                  toolName: res.name,
+                  arguments: (summarizeTraceValue((res.response as any)?.args || {}, 0) as Record<string, unknown>) || {},
+                  result: summarizeTraceValue(res.response, 0),
+                };
+                toolCalls.push(match);
+                const isCancelled = (res.response as any)?.status === "CANCELLED_BY_USER";
+                agentEvents.push({
+                  agentName,
+                  type: isCancelled ? "info" : "tool_call",
+                  description: isCancelled
+                    ? `🚫 Cancelled \`${res.name}\` (declined by user)`
+                    : `🛠️ Executed confirmed tool \`${res.name}\``,
+                  toolName: res.name,
+                  timestamp: evtTs,
+                });
               }
               const toolErr = extractToolErrorInfo(res.name, res.response);
               if (toolErr) {
@@ -725,8 +910,17 @@ export function reconstructSessionHistory(rawEvents: any[]): ReconstructedSessio
       allFailureTraces.push(...errors);
     }
 
+    const permissionDetails: PermissionMessageDetails | undefined = turnPermissionRequest
+      ? {
+          ...turnPermissionRequest,
+          status: "pending",
+          requestedAt: turn.traceTimestamp || turn.lastTimestamp,
+        }
+      : undefined;
+
     const hasAssistantData = Boolean(
       assistantText.trim() ||
+        permissionDetails ||
         agentEvents.length > 0 ||
         toolCalls.length > 0 ||
         executionMessages.length > 0 ||
@@ -737,7 +931,11 @@ export function reconstructSessionHistory(rawEvents: any[]): ReconstructedSessio
       const displayContent =
         assistantText.trim() ||
         formatFailureMarkdown(errors) ||
-        (executionMessages.length > 0 ? executionMessages.join("\n") : "*(Task completed)*");
+        (permissionDetails
+          ? `Confirmation required before executing \`${permissionDetails.for_tool}\`.`
+          : executionMessages.length > 0
+            ? executionMessages.join("\n")
+            : "*(Task completed)*");
 
       const assistantMsgId =
         turn.mapActionsPayloads.find((m) => m.assistantMessageId)?.assistantMessageId ||
@@ -749,6 +947,7 @@ export function reconstructSessionHistory(rawEvents: any[]): ReconstructedSessio
         content: displayContent,
         timestamp: turn.traceTimestamp || turn.lastTimestamp,
         invocationId: turn.invocationId,
+        ...(permissionDetails ? { permissionDetails } : {}),
         ...(agentEvents.length > 0 ? { agentEvents } : {}),
         ...(toolCalls.length > 0 ? { toolCalls } : {}),
         ...(usage ? { usage } : {}),

@@ -2,12 +2,13 @@ import React, { useEffect, useRef, useState } from "react";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { ChatMessage } from "@/types/mcp.types";
 import { cn } from "@/lib/utils";
-import { User, Map, Bot, Pencil, X, Check, Loader2, CheckCircle2, AlertCircle, ShieldAlert, Zap, Sparkles } from "lucide-react";
+import { User, Map, Bot, Pencil, X, Check, Loader2, CheckCircle2, AlertCircle, ShieldAlert, ShieldCheck, ShieldX, Zap, Sparkles } from "lucide-react";
 import { useChatStore } from "@/stores/useChatStore";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import type { AgentEventInfo, AgentFailureTrace } from "@/types/mcp.types";
+import type { AgentEventInfo, AgentFailureTrace, PermissionRequestPayload } from "@/types/mcp.types";
 import { cleanMessageContent, isInternalOrEmptyMessage } from "@/utils/messageCleaner";
+import { isNegativePermissionOption } from "@/lib/permissionUtils";
 
 interface ChatMessageListProps {
   messages: ChatMessage[];
@@ -390,9 +391,136 @@ export const renderMapActions = (message: ChatMessage) => {
   );
 };
 
+export const renderPermissionDetails = (
+  message: ChatMessage,
+  opts?: {
+    canActInline?: boolean;
+    isChatLoading?: boolean;
+    onRespond?: (option: string, req: PermissionRequestPayload) => void;
+  },
+) => {
+  const perm = message.permissionDetails;
+  if (!perm) return null;
+
+  const isApproved = perm.status === "approved";
+  const isDeclined = perm.status === "declined";
+  const isDismissed = perm.status === "dismissed";
+  const isPending = perm.status === "pending";
+
+  const statusBadge = isApproved
+    ? {
+        label: "Approved",
+        classes:
+          "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30",
+        Icon: ShieldCheck,
+        iconColor: "text-emerald-500",
+      }
+    : isDeclined
+      ? {
+          label: "Declined",
+          classes: "bg-destructive/15 text-destructive border-destructive/30",
+          Icon: ShieldX,
+          iconColor: "text-destructive",
+        }
+      : isDismissed
+        ? {
+            label: "Dismissed",
+            classes: "bg-muted text-muted-foreground border-border/60",
+            Icon: ShieldX,
+            iconColor: "text-muted-foreground",
+          }
+        : {
+            label: "Awaiting confirmation",
+            classes: "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30",
+            Icon: ShieldAlert,
+            iconColor: "text-amber-500",
+          };
+
+  const StatusIcon = statusBadge.Icon;
+
+  return (
+    <div
+      className={cn(
+        "mt-2 rounded-lg border px-3 py-2.5 text-[11.5px] flex flex-col gap-1.5 bg-background/55",
+        isApproved
+          ? "border-emerald-500/30"
+          : isDeclined
+            ? "border-destructive/30"
+            : isPending
+              ? "border-amber-500/35"
+              : "border-border/60",
+      )}
+    >
+      <div className="flex items-center gap-1.5 flex-wrap">
+        <StatusIcon className={cn("w-3.5 h-3.5 shrink-0", statusBadge.iconColor)} />
+        <span className="font-semibold text-foreground/90">{perm.title}</span>
+        {perm.for_tool && (
+          <code className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-muted/70 text-foreground/75 border border-border/40">
+            {perm.for_tool}
+          </code>
+        )}
+        <span
+          className={cn(
+            "ml-auto text-[10px] font-semibold px-1.5 py-0.5 rounded-full border shrink-0",
+            statusBadge.classes,
+          )}
+        >
+          {statusBadge.label}
+        </span>
+      </div>
+
+      <p className="text-[11.5px] leading-relaxed text-foreground/75 m-0">
+        {perm.message}
+      </p>
+
+      {perm.selectedOption && (
+        <div className="flex items-center gap-1.5 pt-1 border-t border-border/30 text-[11px] text-foreground/80">
+          {isApproved ? (
+            <CheckCircle2 className="w-3 h-3 text-emerald-500 shrink-0" />
+          ) : (
+            <AlertCircle className="w-3 h-3 text-muted-foreground shrink-0" />
+          )}
+          <span className="text-muted-foreground">Response:</span>
+          <span className="font-medium text-foreground/90">{perm.selectedOption}</span>
+        </div>
+      )}
+
+      {isPending && opts?.canActInline && perm.options?.length > 0 && opts.onRespond && (
+        <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-border/30">
+          {perm.options.map((option, idx) => {
+            const isNegative = isNegativePermissionOption(option, perm);
+            return (
+              <button
+                key={idx}
+                disabled={opts.isChatLoading}
+                onClick={() => opts.onRespond?.(option, perm)}
+                className={cn(
+                  "px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors cursor-pointer",
+                  isNegative
+                    ? "bg-transparent text-muted-foreground border-border/50 hover:bg-muted/40"
+                    : "bg-primary/10 text-primary border-primary/25 hover:bg-primary hover:text-primary-foreground",
+                  "disabled:opacity-50 disabled:cursor-not-allowed",
+                )}
+              >
+                {option}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const ChatMessageList: React.FC<ChatMessageListProps> = ({ messages, aiName }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const { editAndResendMessage, sendMessage, isLoading: isChatLoading } = useChatStore();
+  const {
+    editAndResendMessage,
+    sendMessage,
+    respondToPermission,
+    permissionRequest,
+    isLoading: isChatLoading,
+  } = useChatStore();
   const isImpersonating = useAuthStore((state) => state.isImpersonating);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState("");
@@ -419,9 +547,10 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({ messages, aiNa
 
   return (
     <div ref={scrollRef} className="flex flex-col gap-4 p-4 overflow-y-auto overflow-x-hidden h-full scroll-smooth min-w-0">
-      {displayMessages.map((message) => {
+      {displayMessages.map((message, msgIndex) => {
         const isUser = message.role === "user";
         const options = !isUser ? extractOptionButtons(message) : [];
+        const isLatestMessage = msgIndex === displayMessages.length - 1;
 
         return (
           <div
@@ -533,6 +662,12 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({ messages, aiNa
                   <div className="w-full opacity-100 min-w-0 max-w-full break-words [overflow-wrap:anywhere]">
                     <MarkdownRenderer content={cleanMessageContent(message.content) || "*(No text provided)*"} />
                   </div>
+
+                  {renderPermissionDetails(message, {
+                    canActInline: !isImpersonating && !permissionRequest && isLatestMessage,
+                    isChatLoading,
+                    onRespond: (opt, req) => void respondToPermission(opt, req),
+                  })}
 
                   {/* Interactive Option / Confirmation Buttons */}
                   {!isImpersonating && options.length > 0 && (
