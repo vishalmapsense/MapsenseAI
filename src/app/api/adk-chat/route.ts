@@ -792,6 +792,7 @@ export async function POST(req: NextRequest) {
           artifactService: globalArtifactService,
           memoryService: globalMemoryService,
         });
+        console.log("runner testing-v0001", runner);
 
         const userIds = [user.email, user.id].filter(Boolean) as string[];
         let session = await turnSessionService.getSession({
@@ -1139,6 +1140,7 @@ export async function POST(req: NextRequest) {
           let failedMessage = "";
 
           try {
+            console.log("runner testing-v0001", runner);
           for await (const event of runner.runAsync({
             userId: session.userId,
             sessionId: session.id,
