@@ -12,16 +12,9 @@ export const DUCKDB_CLIENT_TOOLS: ClientToolDefinition[] = [
     type: "function",
     name: "run_client_duckdb_query",
     description:
-      "Execute a fast DuckDB SQL query directly in the browser (client-side DuckDB-Wasm). " +
-      "Use this for SMALL and NORMAL queries: counting features, filtering ('WHERE rating > 4'), " +
-      "sorting ('ORDER BY ... DESC LIMIT 10'), top-N rankings, simple aggregations (COUNT, SUM, AVG, MIN, MAX), " +
-      "and grouping on datasets or layers already visible on the map. " +
-      "Available in-memory tables include 'map_features' (all active features), 'layers' (layer metadata), " +
-      "or sanitized layer names (e.g. 'schools', 'delhi_boundary'). " +
-      "'map_features' includes 'id', 'lng', 'lat', 'geometry' (GeoJSON string), '__layer_name', plus all feature properties. " +
-      "Spatial extension functions (ST_Point, ST_Distance, ST_Within) are supported, and coordinates (lng, lat) can also be used directly. " +
-      "DO NOT use this tool for massive multi-gigabyte datasets or complex backend-only file operations — " +
-      "use the backend run_duck_db_queries tool for heavy workloads.",
+      "Execute a DuckDB SQL query in the browser (DuckDB-Wasm) on loaded map layers, local-file:// attachments, or 'map_features' / 'layers' tables. " +
+      "'map_features' has 'id', 'lng', 'lat', 'geometry' (GeoJSON VARCHAR), '__layer_name', plus pre-computed properties. " +
+      "Use for browser layers and local files; use backend run_duck_db_queries only for large remote HTTP/HTTPS datasets.",
     parameters: {
       type: "object",
       properties: {

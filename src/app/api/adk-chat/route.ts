@@ -15,7 +15,10 @@ import { cookies } from "next/headers";
 import { createClient } from "@/utils/supabase/server";
 import { resolveRequestUserContext } from "@/utils/supabase/admin";
 import { createADKAgent } from "@/agents/adkAgent";
-import type { SpatialDataBuffer } from "@/agents/utils/spatialDataInterceptor";
+import {
+  extractJsonFromTextBlock,
+  type SpatialDataBuffer,
+} from "@/agents/utils/spatialDataInterceptor";
 import type { TabularDataBuffer } from "@/agents/utils/tabularDataInterceptor";
 import type { MapCommand } from "@/stores/useMapStore";
 import {
@@ -23,7 +26,14 @@ import {
   fetchAndNormalizeSpatialUrl,
 } from "@/utils/spatialNormalizer";
 import { callMCPProcess } from "@/app/api/mcp/handlers/mapboxHandler";
-import { grantKey, GUARDED_TOOLS, resetToolCallCounters } from "@/agents/utils/toolGuardrail";
+import { resetToolCallCounters } from "@/agents/utils/toolGuardrail";
+import {
+  ADK_REQUEST_CONFIRMATION_TOOL,
+  classifyTypedConfirmationReply,
+  extractPermissionDetailsFromAdkCall,
+  findPendingAdkToolConfirmation,
+  parseLegacyPermissionResponseText,
+} from "@/lib/permissionUtils";
 import {
   SupabaseSessionService,
   createTurnSessionBuffer,
@@ -39,6 +49,9 @@ import {
 import type {
   AgentEventInfo,
   AgentFailureTrace,
+  PermissionRequestPayload,
+  PermissionResolutionSummary,
+  ToolConfirmationResponsePayload,
   TurnTraceStatus,
 } from "@/types/mcp.types";
 
@@ -117,7 +130,9 @@ function buildFallbackChatText({
   if (tabularCount > 0 || commandsToSend.some((c) => c.type === "RUN_CLIENT_DUCKDB_QUERY")) {
     lines.push("Executed the DuckDB SQL query in your browser — check the **Query Results Panel** for rows.");
   }
-  const mapActions = commandsToSend.filter((c) => c.type !== "RUN_CLIENT_DUCKDB_QUERY");
+  const mapActions = commandsToSend.filter(
+    (c) => c.type !== "RUN_CLIENT_DUCKDB_QUERY" && c.type !== "REQUEST_PERMISSION",
+  );
   if (mapActions.length > 0) {
     lines.push(`Applied ${mapActions.length} map update action${mapActions.length > 1 ? "s" : ""} on your map.`);
   }
@@ -350,7 +365,16 @@ export async function POST(req: NextRequest) {
     provider,
     sessionId: requestedSessionId,
     requestId,
-  } = bodyData;
+    toolConfirmationResponse,
+  } = bodyData as {
+    messages: any[];
+    apiKey?: string;
+    modelId?: string;
+    provider?: string;
+    sessionId?: string;
+    requestId?: string;
+    toolConfirmationResponse?: ToolConfirmationResponsePayload;
+  };
   if (!messages || !Array.isArray(messages) || messages.length === 0) {
     return new Response(JSON.stringify({ error: "Missing messages" }), {
       status: 400,
@@ -441,7 +465,7 @@ export async function POST(req: NextRequest) {
             .join("")
         : "";
 
-  if (!lastMessage.trim()) {
+  if (!lastMessage.trim() && !toolConfirmationResponse) {
     return new Response(
       JSON.stringify({ error: "Latest message content is empty or invalid" }),
       {
@@ -453,7 +477,9 @@ export async function POST(req: NextRequest) {
 
   let userContent: ReturnType<typeof createUserContent>;
   try {
-    userContent = createUserContent(lastMessage);
+    userContent = createUserContent(
+      lastMessage.trim() || toolConfirmationResponse?.selectedOption || "Confirm",
+    );
   } catch (contentErr: any) {
     return new Response(
       JSON.stringify({
@@ -766,6 +792,7 @@ export async function POST(req: NextRequest) {
           artifactService: globalArtifactService,
           memoryService: globalMemoryService,
         });
+        console.log("runner testing-v0001", runner);
 
         const userIds = [user.email, user.id].filter(Boolean) as string[];
         let session = await turnSessionService.getSession({
@@ -802,6 +829,8 @@ export async function POST(req: NextRequest) {
         const clientToolCommands: MapCommand[] = [];
         const toolCallsMade: any[] = [];
         const agentErrors: { agent: string; code: string; message: string }[] = [];
+        let pendingPermissionRequest: PermissionRequestPayload | undefined;
+        let resolvedConfirmationInfo: PermissionResolutionSummary | undefined;
         let finalResponseText = "";
         let lastSuppressedIncomplete = "";
         let finalUsage = {
@@ -810,59 +839,308 @@ export async function POST(req: NextRequest) {
           totalTokenCount: 0,
         };
 
+        const enqueueClientMapCommand = async (
+          toolName: string,
+          args: Record<string, any>,
+        ) => {
+          const commandType = CLIENT_TOOL_COMMAND_MAP[toolName];
+          if (
+            !commandType ||
+            toolName === "request_user_permission" ||
+            toolName === ADK_REQUEST_CONFIRMATION_TOOL
+          ) {
+            return;
+          }
+
+          if (toolName === "map_load_url" && typeof args?.url === "string") {
+            const urlArg = args.url.trim();
+            const labelArg =
+              typeof args?.label === "string" && args.label.trim().length > 0
+                ? args.label.trim()
+                : urlArg.split("/").pop()?.replace(/\.[^/.]+$/, "") || "External Data";
+
+            if (urlArg.startsWith("local-file://")) {
+              sendEvent({
+                type: "status",
+                message: `Loading local file ${labelArg} in browser...`,
+              });
+              clientToolCommands.push({
+                type: "LOAD_URL",
+                payload: {
+                  url: urlArg,
+                  label: labelArg,
+                },
+              });
+            } else {
+              try {
+                sendEvent({
+                  type: "status",
+                  message: `Fetching external spatial data...`,
+                });
+
+                const finalGeojson = await fetchAndNormalizeSpatialUrl(
+                  urlArg,
+                  labelArg,
+                  { resolveMcpResource },
+                );
+
+                if (finalGeojson) {
+                  clientToolCommands.push({
+                    type: "ADD_GEOJSON",
+                    payload: {
+                      geojson: finalGeojson,
+                      label: labelArg,
+                    },
+                  });
+                }
+              } catch (e: any) {
+                const msg = e instanceof Error ? e.message : String(e);
+                console.error("Failed to fetch URL in backend route:", e);
+                agentErrors.push({
+                  agent: "route",
+                  code: "FETCH_FAILED",
+                  message: `Failed to load spatial data from URL: ${msg}`,
+                });
+                recordAgentEvent({
+                  agentName: "route",
+                  type: "error",
+                  description: `❌ Failed to load URL: ${msg.substring(0, 120)}`,
+                  toolName: "map_load_url",
+                  errorCode: "FETCH_FAILED",
+                  errorMessage: msg,
+                  status: "error",
+                });
+                recordFailureTrace({
+                  agentName: "route",
+                  phase: "spatial_fetch",
+                  errorCode: "FETCH_FAILED",
+                  message: `Failed to load spatial data from URL: ${msg}`,
+                  toolName: "map_load_url",
+                  toolArgsSummary: summarizeToolArgs({ url: urlArg, label: labelArg }),
+                  stack: e instanceof Error ? e.stack?.slice(0, 1000) : undefined,
+                  recoverable: true,
+                });
+              }
+            }
+          } else if (toolName === "map_add_geojson" && args?.geojson) {
+            const finalGeojson = normalizeToGeoJSON(
+              args.geojson,
+              (args.label as string) || "Custom Layer",
+            );
+            if (finalGeojson) {
+              clientToolCommands.push({
+                type: "ADD_GEOJSON",
+                payload: {
+                  geojson: finalGeojson,
+                  label: (args.label as string) || "Custom Layer",
+                },
+              });
+            }
+          } else if (toolName === "map_style_layer") {
+            let layerIndex = args.layerIndex;
+            if (typeof layerIndex === "string") {
+              const parsed = parseInt(layerIndex.replace(/\D/g, ""), 10);
+              layerIndex = isNaN(parsed) ? 0 : parsed;
+            } else if (typeof layerIndex !== "number") {
+              layerIndex = 0;
+            }
+            let styleObj = args.style;
+            if (typeof styleObj === "string") {
+              try {
+                styleObj = JSON.parse(styleObj);
+              } catch {}
+            }
+            if (!styleObj || typeof styleObj !== "object") {
+              const { layerIndex: _idx, ...rest } = args;
+              styleObj = rest;
+            }
+            clientToolCommands.push({
+              type: "STYLE_LAYER",
+              payload: {
+                layerIndex,
+                style: styleObj,
+                ...args,
+              },
+            });
+          } else if (toolName === "run_client_duckdb_query") {
+            const queryText =
+              args.queryText || args.query || args.sql || args.sqlQuery || args.query_text || "";
+            clientToolCommands.push({
+              type: "RUN_CLIENT_DUCKDB_QUERY",
+              payload: {
+                ...args,
+                queryText,
+              },
+            });
+          } else {
+            clientToolCommands.push({
+              type: commandType,
+              payload: args || {},
+            });
+          }
+        };
+
         sendEvent({ type: "status", message: "Agent is thinking..." });
 
-        // ─── Permission Response Detection ────────────────────────────
-        // If the user's message is a permission response (sent by PermissionModal),
-        // parse the tool name and set the grant flag in session state BEFORE
-        // the agent runs. This way the beforeToolCallback (guardrail) will
-        // see the flag and allow the guarded tool to execute.
-        const permissionMatch = lastMessage.match(/^\[PERMISSION_RESPONSE:([\w_]+)\]\s*(.+)$/i);
-        if (permissionMatch) {
-          const grantedTool = permissionMatch[1];
-          const userChoice = permissionMatch[2].trim();
-          const isApproval = !/no|cancel|deny|reject/i.test(userChoice);
+        // ─── ADK Native Tool Confirmation Resolution ─────────────────
+        // Inspect session events for an unanswered `adk_request_confirmation` call.
+        // When present, construct the exact ADK `FunctionResponse` so ADK's
+        // `RequestConfirmationLlmRequestProcessor` deterministically resumes or cancels.
+        const pendingConfirmation = findPendingAdkToolConfirmation(session.events || []);
+        const legacyPerm = parseLegacyPermissionResponseText(lastMessage);
+        const typedReplyConfirmation =
+          !toolConfirmationResponse && !legacyPerm && pendingConfirmation
+            ? classifyTypedConfirmationReply(
+                lastMessage,
+                pendingConfirmation.toolConfirmation?.payload as
+                  | { options?: string[]; confirmOption?: string; declineOption?: string }
+                  | undefined,
+              )
+            : null;
 
-          if (isApproval && GUARDED_TOOLS.has(grantedTool)) {
-            const key = grantKey(grantedTool);
-            // Set grant flag in session state so guardrail allows the tool
-            if (session.state) {
-              session.state[key] = true;
-            } else {
-              (session as any).state = { [key]: true };
-            }
-            // Persist state update via session service
-            await runner.sessionService.appendEvent({
+        let currentInput: any | undefined = userContent;
+        let skipRunnerDueToStaleConfirmation = false;
+
+        if (pendingConfirmation) {
+          const isStructuredResponse = typeof toolConfirmationResponse?.confirmed === "boolean";
+          const isLegacyResponse = Boolean(legacyPerm);
+          const isExplicitTypedConfirmation = typedReplyConfirmation !== null;
+
+          if (isStructuredResponse || isLegacyResponse || isExplicitTypedConfirmation) {
+            const confirmed = isStructuredResponse
+              ? Boolean(toolConfirmationResponse!.confirmed)
+              : isLegacyResponse
+                ? Boolean(legacyPerm!.confirmed)
+                : Boolean(typedReplyConfirmation);
+            const selectedOption = isStructuredResponse
+              ? String(
+                  toolConfirmationResponse!.selectedOption ||
+                    (confirmed ? "Yes, proceed" : "No, cancel"),
+                )
+              : isLegacyResponse
+                ? legacyPerm!.option
+                : lastMessage.trim();
+
+            resolvedConfirmationInfo = {
+              confirmationId: pendingConfirmation.confirmationCallId,
+              toolName: pendingConfirmation.originalFunctionCall?.name,
+              confirmed,
+              selectedOption,
+            };
+
+            currentInput = {
+              role: "user",
+              parts: [
+                {
+                  functionResponse: {
+                    id: pendingConfirmation.confirmationCallId,
+                    name: ADK_REQUEST_CONFIRMATION_TOOL,
+                    response: {
+                      confirmed,
+                      payload: {
+                        ...(pendingConfirmation.toolConfirmation?.payload || {}),
+                        ...(toolConfirmationResponse?.payload || {}),
+                        selectedOption,
+                      },
+                    },
+                  },
+                },
+              ],
+            };
+            console.log(
+              `🔑 [ADK Route] Resuming ADK confirmation (${pendingConfirmation.confirmationCallId}) for "${resolvedConfirmationInfo.toolName}" | confirmed=${confirmed}`,
+            );
+          } else {
+            // User dismissed the confirmation modal and moved to a new unrelated request.
+            // Cleanly close the dangling originalFunctionCall so Gemini history stays valid.
+            const dismissInvocationId = crypto.randomUUID();
+            const nowTs = Date.now();
+            await turnSessionService.appendEvent({
               session,
               event: {
                 id: crypto.randomUUID(),
-                invocationId: crypto.randomUUID(),
-                timestamp: Date.now(),
-                source: "system",
-                actions: {
-                  stateDelta: { [key]: true },
+                invocationId: dismissInvocationId,
+                timestamp: nowTs,
+                author: "user",
+                content: {
+                  role: "user",
+                  parts: [
+                    {
+                      functionResponse: {
+                        id: pendingConfirmation.confirmationCallId,
+                        name: ADK_REQUEST_CONFIRMATION_TOOL,
+                        response: {
+                          confirmed: false,
+                          payload: {
+                            ...(pendingConfirmation.toolConfirmation?.payload || {}),
+                            selectedOption: "Dismissed",
+                            dismissed: true,
+                          },
+                        },
+                      },
+                    },
+                  ],
                 },
+                actions: {},
               } as any,
             });
-            console.log(`🔑 [ADK Route] Permission GRANTED for "${grantedTool}" — grant flag set in session state.`);
-          } else {
-            console.log(`🚫 [ADK Route] Permission DENIED for "${grantedTool}" by user (choice: "${userChoice}").`);
+            if (pendingConfirmation.originalFunctionCall?.id) {
+              await turnSessionService.appendEvent({
+                session,
+                event: {
+                  id: crypto.randomUUID(),
+                  invocationId: dismissInvocationId,
+                  timestamp: nowTs + 1,
+                  author: pendingConfirmation.author || "map_ui_agent",
+                  content: {
+                    role: "user",
+                    parts: [
+                      {
+                        functionResponse: {
+                          id: pendingConfirmation.originalFunctionCall.id,
+                          name:
+                            pendingConfirmation.originalFunctionCall.name ||
+                            "guarded_tool",
+                          response: {
+                            status: "CANCELLED_BY_USER",
+                            cancelled: true,
+                            message:
+                              "Previous confirmation was dismissed by the user.",
+                          },
+                        },
+                      },
+                    ],
+                  },
+                  actions: {},
+                } as any,
+              });
+            }
+            console.log(
+              `ℹ️ [ADK Route] Auto-closed unanswered confirmation (${pendingConfirmation.confirmationCallId}) before handling new user prompt.`,
+            );
           }
+        } else if (toolConfirmationResponse) {
+          // Stale or duplicate confirmation click after already resolved
+          skipRunnerDueToStaleConfirmation = true;
+          finalResponseText = toolConfirmationResponse.confirmed
+            ? "This confirmation request has already been processed."
+            : "This confirmation request was already closed. No changes were made.";
+          sendEvent({ type: "stream", message: finalResponseText });
         }
 
-        let currentInput: any | undefined = userContent;
         let retryCount = 0;
         const maxRetries = 2;
         let fatalToolUnavailable = false;
         let lastActiveAgent = "unknown_agent";
 
-        while (true) {
+        while (!skipRunnerDueToStaleConfirmation) {
           let routingErrorDetected = false;
           let emptyOutputErrorDetected = false;
           let failedAgent = "";
           let failedMessage = "";
 
           try {
+            console.log("runner testing-v0001", runner);
           for await (const event of runner.runAsync({
             userId: session.userId,
             sessionId: session.id,
@@ -903,178 +1181,129 @@ export async function POST(req: NextRequest) {
 
               if (part.functionCall) {
                 const call = part.functionCall;
-                console.log(
-                  `🛠️ [ADK Flow - ${agentName}] called tool: ${call.name}`,
-                );
+                if (call.name === ADK_REQUEST_CONFIRMATION_TOOL) {
+                  const permPayload = extractPermissionDetailsFromAdkCall(
+                    call,
+                    event.invocationId,
+                  );
+                  pendingPermissionRequest = permPayload;
 
-                sendEvent({
-                  type: "status",
-                  message: `Executing tool: ${call.name}`,
-                });
+                  const origCallId = (call.args as any)?.originalFunctionCall?.id;
+                  const pausedMatch = toolCallsMade.find(
+                    (t) =>
+                      (origCallId && t.callId === origCallId) ||
+                      (t.toolName === permPayload.for_tool && t.result === null),
+                  );
+                  if (pausedMatch) {
+                    pausedMatch.result = {
+                      status: "AWAITING_CONFIRMATION",
+                      confirmationId: permPayload.confirmationId,
+                    };
+                  }
 
-                if (agentName && agentName !== "user") {
-                  recordAgentEvent({
-                    agentName,
-                    type: "tool_call",
-                    description: `🛠️ Called tool \`${call.name}\``,
-                    toolName: call.name,
-                    argsSummary: summarizeToolArgs(call.args),
+                  console.log(
+                    `🛡️ [ADK Flow - ${agentName}] paused for ADK confirmation on "${permPayload.for_tool}" (id: ${permPayload.confirmationId})`,
+                  );
+
+                  sendEvent({
+                    type: "status",
+                    message: `Waiting for confirmation: ${permPayload.title}`,
                   });
-                }
 
-                toolCallsMade.push({
-                  toolName: call.name,
-                  arguments: call.args,
-                  result: null,
-                  ...(agentName ? { _agentName: agentName } : {}),
-                });
+                  recordAgentEvent({
+                    agentName: agentName || "guardrail",
+                    type: "info",
+                    description: `🛡️ Confirmation required for \`${permPayload.for_tool}\``,
+                    toolName: permPayload.for_tool,
+                  });
 
-                // Map to frontend map command
-                const commandType = call.name
-                  ? CLIENT_TOOL_COMMAND_MAP[call.name]
-                  : undefined;
-                if (commandType) {
-                  if (
-                    call.name === "map_load_url" &&
-                    typeof call.args?.url === "string"
-                  ) {
-                    const urlArg = call.args.url.trim();
-                    const labelArg =
-                      typeof call.args?.label === "string" && call.args.label.trim().length > 0
-                        ? call.args.label.trim()
-                        : urlArg.split("/").pop()?.replace(/\.[^/.]+$/, "") || "External Data";
+                  clientToolCommands.push({
+                    type: "REQUEST_PERMISSION",
+                    payload: permPayload,
+                  });
+                } else {
+                  console.log(
+                    `🛠️ [ADK Flow - ${agentName}] called tool: ${call.name}`,
+                  );
 
-                    if (urlArg.startsWith("local-file://")) {
-                      sendEvent({
-                        type: "status",
-                        message: `Loading local file ${labelArg} in browser...`,
-                      });
-                      clientToolCommands.push({
-                        type: "LOAD_URL",
-                        payload: {
-                          url: urlArg,
-                          label: labelArg,
-                        },
-                      });
-                    } else {
-                      try {
-                        sendEvent({
-                          type: "status",
-                          message: `Fetching external spatial data...`,
-                        });
+                  sendEvent({
+                    type: "status",
+                    message: `Executing tool: ${call.name}`,
+                  });
 
-                        const finalGeojson = await fetchAndNormalizeSpatialUrl(
-                          urlArg,
-                          labelArg,
-                          { resolveMcpResource },
-                        );
-
-                        if (finalGeojson) {
-                          clientToolCommands.push({
-                            type: "ADD_GEOJSON",
-                            payload: {
-                              geojson: finalGeojson,
-                              label: labelArg,
-                            },
-                          });
-                        }
-                      } catch (e: any) {
-                        const msg = e instanceof Error ? e.message : String(e);
-                        console.error("Failed to fetch URL in backend route:", e);
-                        agentErrors.push({
-                          agent: "route",
-                          code: "FETCH_FAILED",
-                          message: `Failed to load spatial data from URL: ${msg}`,
-                        });
-                        recordAgentEvent({
-                          agentName: "route",
-                          type: "error",
-                          description: `❌ Failed to load URL: ${msg.substring(0, 120)}`,
-                          toolName: "map_load_url",
-                          errorCode: "FETCH_FAILED",
-                          errorMessage: msg,
-                          status: "error",
-                        });
-                        recordFailureTrace({
-                          agentName: "route",
-                          phase: "spatial_fetch",
-                          errorCode: "FETCH_FAILED",
-                          message: `Failed to load spatial data from URL: ${msg}`,
-                          toolName: "map_load_url",
-                          toolArgsSummary: summarizeToolArgs({ url: urlArg, label: labelArg }),
-                          stack: e instanceof Error ? e.stack?.slice(0, 1000) : undefined,
-                          recoverable: true,
-                        });
-                      }
-                    }
-                  } else if (
-                    call.name === "map_add_geojson" &&
-                    call.args?.geojson
-                  ) {
-                    const finalGeojson = normalizeToGeoJSON(
-                      call.args.geojson,
-                      (call.args.label as string) || "Custom Layer",
-                    );
-                    if (finalGeojson) {
-                      clientToolCommands.push({
-                        type: "ADD_GEOJSON",
-                        payload: {
-                          geojson: finalGeojson,
-                          label: (call.args.label as string) || "Custom Layer",
-                        },
-                      });
-                    }
-                  } else if (call.name === "map_style_layer") {
-                    const args = (call.args || {}) as Record<string, any>;
-                    let layerIndex = args.layerIndex;
-                    if (typeof layerIndex === "string") {
-                      const parsed = parseInt(layerIndex.replace(/\D/g, ""), 10);
-                      layerIndex = isNaN(parsed) ? 0 : parsed;
-                    } else if (typeof layerIndex !== "number") {
-                      layerIndex = 0;
-                    }
-                    let styleObj = args.style;
-                    if (typeof styleObj === "string") {
-                      try { styleObj = JSON.parse(styleObj); } catch {}
-                    }
-                    if (!styleObj || typeof styleObj !== "object") {
-                      const { layerIndex: _idx, ...rest } = args;
-                      styleObj = rest;
-                    }
-                    clientToolCommands.push({
-                      type: "STYLE_LAYER",
-                      payload: {
-                        layerIndex,
-                        style: styleObj,
-                        ...args,
-                      },
-                    });
-                  } else if (call.name === "run_client_duckdb_query") {
-                    const args = (call.args || {}) as Record<string, any>;
-                    const queryText = args.queryText || args.query || args.sql || args.sqlQuery || args.query_text || "";
-                    clientToolCommands.push({
-                      type: "RUN_CLIENT_DUCKDB_QUERY",
-                      payload: {
-                        ...args,
-                        queryText,
-                      },
-                    });
-                  } else {
-                    clientToolCommands.push({
-                      type: commandType,
-                      payload: call.args || {},
+                  if (agentName && agentName !== "user") {
+                    recordAgentEvent({
+                      agentName,
+                      type: "tool_call",
+                      description: `🛠️ Called tool \`${call.name}\``,
+                      toolName: call.name,
+                      argsSummary: summarizeToolArgs(call.args),
                     });
                   }
+
+                  toolCallsMade.push({
+                    callId: call.id,
+                    toolName: call.name,
+                    arguments: call.args,
+                    result: null,
+                    ...(agentName ? { _agentName: agentName } : {}),
+                  });
                 }
               }
 
               if (part.functionResponse) {
                 const res = part.functionResponse;
-                const match = toolCallsMade.find(
-                  (t) => t.toolName === res.name && t.result === null,
+                let match = toolCallsMade.find(
+                  (t) =>
+                    (res.id && t.callId === res.id) ||
+                    (t.toolName === res.name && t.result === null),
                 );
                 if (match) {
                   match.result = res.response;
+                } else if (res.name && res.name !== ADK_REQUEST_CONFIRMATION_TOOL) {
+                  const resumedArgs =
+                    (res.response as any)?.args ||
+                    (pendingConfirmation?.originalFunctionCall?.id === res.id
+                      ? pendingConfirmation?.originalFunctionCall?.args
+                      : undefined) ||
+                    {};
+                  match = {
+                    callId: res.id,
+                    toolName: res.name,
+                    arguments: resumedArgs,
+                    result: res.response,
+                    ...(agentName ? { _agentName: agentName } : {}),
+                  };
+                  toolCallsMade.push(match);
+
+                  const isCancelled = (res.response as any)?.status === "CANCELLED_BY_USER";
+                  recordAgentEvent({
+                    agentName: agentName || "guardrail",
+                    type: isCancelled ? "info" : "tool_call",
+                    description: isCancelled
+                      ? `🚫 Cancelled \`${res.name}\` (declined by user)`
+                      : `🛠️ Executed confirmed tool \`${res.name}\``,
+                    toolName: res.name,
+                    argsSummary: summarizeToolArgs(resumedArgs),
+                  });
+                }
+
+                // Queue client map commands ONLY when tool execution actually succeeded
+                const respObj = res.response as Record<string, any> | undefined;
+                if (
+                  res.name &&
+                  CLIENT_TOOL_COMMAND_MAP[res.name] &&
+                  respObj?._type === "client_tool_call" &&
+                  respObj?.status !== "AWAITING_CONFIRMATION" &&
+                  respObj?.status !== "CANCELLED_BY_USER" &&
+                  respObj?.status !== "BLOCKED" &&
+                  !respObj?.isError
+                ) {
+                  const effectiveArgs =
+                    (respObj.args && typeof respObj.args === "object"
+                      ? respObj.args
+                      : match?.arguments) || {};
+                  await enqueueClientMapCommand(res.name, effectiveArgs);
                 }
 
                 const toolErrorInfo = res.name
@@ -1146,12 +1375,10 @@ export async function POST(req: NextRequest) {
                         typeof block.text === "string"
                       ) {
                         const trimmed = block.text.trim();
-                        if (
-                          trimmed.startsWith("{") ||
-                          trimmed.startsWith("[")
-                        ) {
+                        const embeddedJson = extractJsonFromTextBlock(trimmed);
+                        if (embeddedJson) {
                           norm = normalizeToGeoJSON(
-                            trimmed,
+                            embeddedJson,
                             res.name || "Mapbox Data",
                           );
                         }
@@ -1529,6 +1756,8 @@ export async function POST(req: NextRequest) {
             }
           }
 
+          let addedSpatialLayer = false;
+
           for (const item of spatialDataBuffer) {
             // Deduplication: Skip emitting ADD_GEOJSON for tools that have dedicated command handling
             if (item.toolName === "compare_pincodes_locus_score" && compareCmd) {
@@ -1558,6 +1787,7 @@ export async function POST(req: NextRequest) {
                     type: "ADD_GEOJSON",
                     payload: { geojson: resolved, label: item.label },
                   });
+                  addedSpatialLayer = true;
                   console.log(
                     `  ✅ Resolved and added ${resolved.features.length} features from ${uri}`,
                   );
@@ -1585,6 +1815,7 @@ export async function POST(req: NextRequest) {
                   return !seen.has(key);
                 });
                 existingCmd.payload.geojson.features.push(...newToAdd);
+                addedSpatialLayer = true;
                 console.log(
                   `  ✅ Merged ${newToAdd.length} features into existing command "${item.label}" (Total: ${existingCmd.payload.geojson.features.length})`,
                 );
@@ -1593,11 +1824,21 @@ export async function POST(req: NextRequest) {
                   type: "ADD_GEOJSON",
                   payload: { geojson: item.geojson, label: item.label },
                 });
+                addedSpatialLayer = true;
                 console.log(
                   `  ✅ Added ${item.geojson.features.length} features from ${item.toolName} (buffer)`,
                 );
               }
             }
+          }
+
+          if (
+            addedSpatialLayer &&
+            !clientToolCommands.some((c) =>
+              ["FIT_BOUNDS", "FLY_TO", "SET_ZOOM", "ZOOM_IN", "ZOOM_OUT"].includes(c.type),
+            )
+          ) {
+            clientToolCommands.push({ type: "FIT_BOUNDS", payload: {} });
           }
         }
 
@@ -1776,20 +2017,30 @@ export async function POST(req: NextRequest) {
         }
 
         if (!finalResponseText.trim()) {
-          const fallbackText = buildFallbackChatText({
-            agentErrors,
-            attachedFileLines,
-            commandsToSend,
-            tabularCount: tabularDataBuffer.length,
-            lastSuppressedIncomplete,
-          });
-          if (fallbackText) {
-            finalResponseText = fallbackText;
-            sendEvent({ type: "stream", message: fallbackText });
+          if (pendingPermissionRequest) {
+            finalResponseText = `Confirmation required before executing \`${pendingPermissionRequest.for_tool}\`.`;
+            sendEvent({ type: "stream", message: finalResponseText });
+          } else {
+            const fallbackText = buildFallbackChatText({
+              agentErrors,
+              attachedFileLines,
+              commandsToSend,
+              tabularCount: tabularDataBuffer.length,
+              lastSuppressedIncomplete,
+            });
+            if (fallbackText) {
+              finalResponseText = fallbackText;
+              sendEvent({ type: "stream", message: fallbackText });
+            }
           }
         }
 
-        const sanitizedToolCalls = toolCallsMade.map(({ _agentName, ...tc }) => tc);
+        const sanitizedToolCalls = toolCallsMade.map((tc) => {
+          const copy = { ...tc };
+          delete copy._agentName;
+          delete copy.callId;
+          return copy;
+        });
         const durationMs = Date.now() - turnStartTime;
         const hasBlockingFailure =
           hasBlockingToolError ||
@@ -1802,7 +2053,7 @@ export async function POST(req: NextRequest) {
             : "success";
 
         // Ensure user prompt is recorded even if runner failed before appending user event
-        if (!userEventPersistedInTurn) {
+        if (!userEventPersistedInTurn && !skipRunnerDueToStaleConfirmation) {
           await turnSessionService.appendEvent({
             session,
             event: {
@@ -1810,35 +2061,41 @@ export async function POST(req: NextRequest) {
               invocationId: turnInvocationId,
               timestamp: turnStartTime,
               author: "user",
-              content: userContent,
+              content: currentInput || userContent,
               actions: {},
             } as any,
           });
           userEventPersistedInTurn = true;
         }
 
-        turnSessionService.enqueueTraceEvent(
-          session,
-          createAgentTraceEvent({
-            invocationId: turnInvocationId,
-            kind: traceStatus === "success" ? "agent_trace" : "failure_trace",
-            trace: {
+        if (!skipRunnerDueToStaleConfirmation) {
+          turnSessionService.enqueueTraceEvent(
+            session,
+            createAgentTraceEvent({
               invocationId: turnInvocationId,
-              clientRequestId,
-              status: traceStatus,
-              modelId: selectedModelId,
-              durationMs,
-              startedAt: turnStartTime,
-              completedAt: Date.now(),
-              userPromptPreview: lastMessage.slice(0, 140),
-              assistantText: finalResponseText,
-              agentEvents: collectedAgentEvents,
-              toolCalls: summarizeToolCallsForTrace(sanitizedToolCalls),
-              usage: finalUsage,
-              errors: collectedFailureTraces,
-            },
-          }),
-        );
+              kind: traceStatus === "success" ? "agent_trace" : "failure_trace",
+              trace: {
+                invocationId: turnInvocationId,
+                clientRequestId,
+                status: traceStatus,
+                modelId: selectedModelId,
+                durationMs,
+                startedAt: turnStartTime,
+                completedAt: Date.now(),
+                userPromptPreview: resolvedConfirmationInfo
+                  ? resolvedConfirmationInfo.selectedOption
+                  : lastMessage.slice(0, 140),
+                assistantText: finalResponseText,
+                agentEvents: collectedAgentEvents,
+                toolCalls: summarizeToolCallsForTrace(sanitizedToolCalls),
+                usage: finalUsage,
+                errors: collectedFailureTraces,
+                ...(pendingPermissionRequest ? { permissionRequest: pendingPermissionRequest } : {}),
+                ...(resolvedConfirmationInfo ? { permissionResolution: resolvedConfirmationInfo } : {}),
+              },
+            }),
+          );
+        }
 
         await turnSessionService.flush(session);
 
@@ -1853,6 +2110,8 @@ export async function POST(req: NextRequest) {
             content: { text: finalResponseText, commands: [] },
             toolCalls: sanitizedToolCalls,
             clientToolCommands: commandsToSend,
+            ...(pendingPermissionRequest ? { permissionRequest: pendingPermissionRequest } : {}),
+            ...(resolvedConfirmationInfo ? { permissionResolution: resolvedConfirmationInfo } : {}),
             attachedFiles: attachedFileLines.length > 0 ? attachedFileLines : undefined,
             // Only send the final (last) query result to avoid cluttering the UI with intermediate retries
             queryResults: tabularDataBuffer.length > 0 ? [tabularDataBuffer[tabularDataBuffer.length - 1]] : undefined,

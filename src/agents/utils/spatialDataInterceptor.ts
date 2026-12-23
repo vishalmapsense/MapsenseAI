@@ -124,11 +124,100 @@ export function createLightweightSummary(
     );
   }
 
+  // Offline Turf / Mapbox geometry outputs (buffer_tool, simplify_tool, bbox_tool, centroid_tool, union/intersect/etc.)
+  if (Array.isArray(rawResponse?.bufferedPolygon) && rawResponse.bufferedPolygon.length > 0) {
+    const rings = rawResponse.bufferedPolygon.length;
+    const vertices = Array.isArray(rawResponse.bufferedPolygon[0])
+      ? rawResponse.bufferedPolygon[0].length
+      : 0;
+    return (
+      `✅ Buffer zone created (${rawResponse.distance} ${rawResponse.units || "kilometers"}, Polygon with ${rings} ring${rings !== 1 ? "s" : ""}, ${vertices} vertices) and sent directly to the map for rendering & auto-fit. ` +
+      `Do NOT call map_add_geojson or map_load_url — the buffer is already drawn on the map.`
+    );
+  }
+
+  if (Array.isArray(rawResponse?.simplified)) {
+    return (
+      `✅ Simplified geometry (${rawResponse.originalVertexCount} → ${rawResponse.simplifiedVertexCount} vertices, ${rawResponse.reductionPercentage}% reduction) extracted and rendered on the map. ` +
+      `Do NOT call map_add_geojson — the data is already on the map.`
+    );
+  }
+
+  if (Array.isArray(rawResponse?.bbox) && rawResponse.bbox.length === 4) {
+    return (
+      `✅ Bounding box [${rawResponse.bbox.join(", ")}] converted to Polygon and sent directly to the map for rendering. ` +
+      `Do NOT call map_add_geojson — the data is already on the map.`
+    );
+  }
+
+  for (const [key, label] of [
+    ["centroid", "Centroid"],
+    ["destination", "Destination point"],
+    ["midpoint", "Midpoint"],
+    ["nearest", "Nearest point"],
+  ] as const) {
+    const pt = rawResponse?.[key];
+    if (pt && typeof pt.longitude === "number" && typeof pt.latitude === "number") {
+      const extra =
+        rawResponse.distance !== undefined
+          ? ` (distance: ${rawResponse.distance} ${rawResponse.units || ""}${rawResponse.bearing !== undefined ? `, bearing: ${rawResponse.bearing}°` : ""})`
+          : "";
+      return (
+        `✅ ${label} at [${pt.longitude}, ${pt.latitude}]${extra} extracted and rendered on the map. ` +
+        `Do NOT call map_add_geojson — the point is already on the map.`
+      );
+    }
+  }
+
+  if (Array.isArray(rawResponse?.points_within)) {
+    return (
+      `✅ ${rawResponse.count ?? rawResponse.points_within.length} of ${rawResponse.total ?? rawResponse.points_within.length} points within polygon extracted and rendered on the map. ` +
+      `Do NOT call map_add_geojson — the points are already on the map.`
+    );
+  }
+
+  if (rawResponse?.geometry && typeof rawResponse.geometry === "object" && !Array.isArray(rawResponse.coordinates)) {
+    const gType = rawResponse.geometry.type || rawResponse.type || "Geometry";
+    return (
+      `✅ Computed ${gType} geometry (${toolName}) extracted and sent directly to the map for rendering. ` +
+      `Do NOT call map_add_geojson — the data is already on the map.`
+    );
+  }
+
   // Generic MCP response
   return (
     `✅ ${fc} features extracted from ${toolName} and sent directly to the map for rendering. ` +
     `Do NOT call map_add_geojson or map_load_url — the data is already on the map.`
   );
+}
+
+/**
+ * Extracts and parses a JSON object/array from an MCP text block, including
+ * prose-prefixed blocks (e.g. "Union computed...\n{ \"type\": \"Polygon\"... }").
+ */
+export function extractJsonFromTextBlock(text: string): unknown | null {
+  const trimmed = (text || "").trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      /* fall through to embedded extraction */
+    }
+  }
+
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace > 0 && lastBrace > firstBrace) {
+    try {
+      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+    } catch {
+      /* ignore non-JSON prose */
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -217,11 +306,12 @@ export function extractSpatialFromResponse(
           };
         }
 
-        // Check for inline JSON
-        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-          const norm = normalizeToGeoJSON(trimmed, toolName || "Spatial Data");
+        // Check for inline or embedded JSON (e.g. GeoJSON or geometry text block)
+        const parsedJson = extractJsonFromTextBlock(trimmed);
+        if (parsedJson) {
+          const norm = normalizeToGeoJSON(parsedJson, toolName || "Spatial Data");
           if (norm?.features?.length > 0) {
-            return { normalized: norm, rawParsed: JSON.parse(trimmed) };
+            return { normalized: norm, rawParsed: parsedJson };
           }
         }
 

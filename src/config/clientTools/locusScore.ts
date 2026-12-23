@@ -5,7 +5,7 @@ export const LOCUS_SCORE_TOOLS: ClientToolDefinition[] = [
     type: "function",
     name: "compare_pincodes_locus_score",
     description:
-      "Compare two Indian PIN codes or postal zip codes using LocusScore AI Location Intelligence. Computes proximity-decayed amenity scores across 8 OSM categories (Education, Healthcare, Daily Needs & Retail, Food & Beverage, Banking & Finance, Transit & Connectivity, Recreation & Open Space, Civic & Community) with distance decay AmenityValue = Σ [ 1 / (1 + distance_km / d0) ] (d0 ≈ 0.5 km) and city-wide min-max normalization (0-100). Computes sector-weighted LocationScore for Real Estate (homebuyer), FMCG / Retail (store site selection), or Quick-Commerce (dark store catchment), or custom specified amenities. Automatically renders the POI markers with category colors and 1 km buffer boundaries on the map.",
+      "Compare two Indian PIN/ZIP codes with LocusScore across 8 OSM categories using distance decay AmenityValue = Σ[1/(1+distance_km/d0)] (d0=0.5km) and sector weights ('real_estate'|'fmcg_retail'|'quick_commerce'). Renders boundary & amenity layers on the map.",
     parameters: {
       type: "object",
       properties: {
@@ -22,7 +22,7 @@ export const LOCUS_SCORE_TOOLS: ClientToolDefinition[] = [
         sector: {
           type: "string",
           description:
-            "Business sector profile for scoring weights: 'real_estate' (20% education, 15% healthcare, 15% daily needs, 5% F&B, 5% banking, 20% transit, 10% recreation, 10% civic), 'fmcg_retail' (10% education, 5% healthcare, 25% daily needs, 15% F&B, 10% banking, 20% transit, 5% recreation, 10% civic), or 'quick_commerce' (5% education, 10% healthcare, 20% daily needs, 10% F&B, 5% banking, 25% transit, 0% recreation, 25% civic).",
+            "Sector weight profile: 'real_estate', 'fmcg_retail', or 'quick_commerce'.",
           enum: ["real_estate", "fmcg_retail", "quick_commerce"],
         },
         specificAmenities: {

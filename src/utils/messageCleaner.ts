@@ -13,6 +13,7 @@ export function cleanMessageContent(text: string): string {
     .replace(/\[SELECTED_MAP_LAYERS\][\s\S]*/gi, "")
     .replace(/\[ATTACHED_BOUNDARY_CONTEXT\][\s\S]*?\[\/ATTACHED_BOUNDARY_CONTEXT\]/gi, "")
     .replace(/\[ATTACHED_LOCAL_FILES\][\s\S]*?\[\/ATTACHED_LOCAL_FILES\]/gi, "")
+    .replace(/\[PERMISSION_RESPONSE:[^\]]+\]\s*/gi, "")
     .replace(/\[(?:OPTION|SUGGESTION|CHOICE):\s*([^\]]+)\]/gi, "")
     .trim();
 }

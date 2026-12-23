@@ -108,7 +108,7 @@ export const DRAWING_TOOLS: ClientToolDefinition[] = [
   {
     type: "function",
     name: "map_delete_geometry",
-    description: "Activate geometry deletion mode. Allows the user to select and delete shapes. CRITICAL: This is a DESTRUCTIVE action. You MUST call `request_user_permission` tool FIRST to get explicit user consent before returning this tool. Do NOT call this tool without user permission.",
+    description: "Activate geometry deletion mode. Allows the user to select and delete shapes. Call this tool directly — the runtime automatically pauses and prompts the user for confirmation before executing.",
     parameters: { type: "object", properties: {}, additionalProperties: false },
     strict: true
   },
@@ -124,16 +124,19 @@ export const DRAWING_TOOLS: ClientToolDefinition[] = [
   {
     type: "function",
     name: "map_buffer_geometry",
-    description: "CRITICAL: Always use this tool whenever the user mentions the word 'buffer' or asks to create/draw a buffer. Create a buffer around the currently selected geometry. If no geometry is selected, draw a default buffer (circle) at the center of the current map view. If the user provides a distance, use it; otherwise, default to 1.",
+    description:
+      "Draw a circular buffer zone (in km) on the map around optional coordinates (lat, lng) or around the current map viewport center when coordinates are omitted.",
     parameters: {
       type: "object",
       properties: {
-        distance: { type: "number", description: "Buffer distance in kilometers. Default is 1 if not provided by user." }
+        distance: { type: "number", description: "Buffer distance in kilometers. Default is 1 if not provided by user." },
+        lat: { type: "number", description: "Optional center latitude in degrees (-90 to 90)." },
+        lng: { type: "number", description: "Optional center longitude in degrees (-180 to 180)." },
       },
       required: ["distance"],
       additionalProperties: false
     },
-    strict: true
+    strict: false
   },
   {
     type: "function",

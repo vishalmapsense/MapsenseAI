@@ -132,6 +132,43 @@ export interface QueryResultData {
   suggestedLayers?: SuggestedVisualizationLayer[];
 }
 
+export type PermissionStatus = "pending" | "approved" | "declined" | "dismissed";
+
+export interface PermissionRequestPayload {
+  confirmationId: string;
+  invocationId?: string;
+  for_tool: string;
+  title: string;
+  message: string;
+  options: string[];
+  confirmOption?: string;
+  declineOption?: string;
+  args?: Record<string, unknown>;
+}
+
+export interface PermissionMessageDetails extends PermissionRequestPayload {
+  status: PermissionStatus;
+  selectedOption?: string;
+  decidedAt?: number;
+  requestedAt?: number;
+}
+
+export interface PermissionResolutionSummary {
+  confirmationId: string;
+  toolName?: string;
+  confirmed: boolean;
+  selectedOption: string;
+}
+
+export interface ToolConfirmationResponsePayload {
+  confirmationId: string;
+  invocationId?: string;
+  toolName?: string;
+  confirmed: boolean;
+  selectedOption: string;
+  payload?: Record<string, unknown>;
+}
+
 export interface ChatMessage {
   id: string;
   role: MessageRole;
@@ -151,6 +188,8 @@ export interface ChatMessage {
   modelId?: string;
   queryResults?: QueryResultData[];
   suggestions?: string[];
+  permissionDetails?: PermissionMessageDetails;
+  isPermissionResponse?: boolean;
 }
 
 // ─── MCP Tool Types ────────────────────────────────────────────

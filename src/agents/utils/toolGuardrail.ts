@@ -1,23 +1,25 @@
 /**
  * Tool Guardrail — beforeToolCallback
  * ─────────────────────────────────────────────────────────────
- * Programmatically blocks destructive / heavy / critical tools
- * BEFORE they execute. The LLM's tool call is intercepted and
- * a "BLOCKED" response is returned, forcing the agent to call
- * `request_user_permission` first.
+ * Deterministically gates destructive / heavy / critical tools
+ * BEFORE they execute using Google ADK's native Tool Confirmation
+ * (`context.toolConfirmation` + `context.requestConfirmation()`).
  *
- * Permission state is tracked via ADK session state:
- *   state["_guard_granted:<tool_name>"] = true
- *
- * When `request_user_permission` is called with `for_tool`,
- * the afterToolCallback sets the grant flag. On the next
- * invocation (after user approves), the guarded tool is allowed.
+ * Flow:
+ * 1. First call: `context.toolConfirmation` is undefined.
+ *    Calls `context.requestConfirmation({ hint, payload })` and
+ *    returns `{ status: "AWAITING_CONFIRMATION" }`. ADK yields an
+ *    `adk_request_confirmation` event and pauses invocation.
+ * 2. Resumption (after user responds via `adk_request_confirmation`):
+ *    - `confirmed === true`: returns `undefined`, allowing ADK to execute the tool.
+ *    - `confirmed === false`: returns `{ status: "CANCELLED_BY_USER" }`, skipping execution.
  *
  * Used by: adkAgent.ts → beforeToolCallback on all agents
  * ─────────────────────────────────────────────────────────────
  */
 
-import type { BaseTool } from "@google/adk";
+import type { BaseTool, Context } from "@google/adk";
+import { getGuardedToolConfirmationMeta } from "@/lib/permissionUtils";
 
 /**
  * Tools that MUST receive explicit user permission before execution.
@@ -57,19 +59,17 @@ export function grantKey(toolName: string): string {
 }
 
 /**
- * beforeToolCallback — blocks guarded tools unless permission was granted.
+ * beforeToolCallback — gates guarded tools via Google ADK's native Tool Confirmation.
  *
- * If the tool is in GUARDED_TOOLS and session state does NOT have
- * `_guard_granted:<tool_name> = true`, it returns a BLOCKED response
- * (the ADK framework skips the tool call and uses this as the result).
- *
- * If permission WAS granted, it clears the grant flag (one-time use)
- * and allows execution by returning undefined.
+ * - If `context.toolConfirmation` is absent, invokes `context.requestConfirmation(...)`
+ *   so ADK emits `adk_request_confirmation` and pauses the invocation deterministically.
+ * - If `context.toolConfirmation.confirmed === false`, cancels execution cleanly.
+ * - If `context.toolConfirmation.confirmed === true`, returns `undefined` to execute the tool.
  */
 export const toolGuardrailCallback = async (params: {
   tool: BaseTool;
   args: Record<string, unknown>;
-  context: any; // ADK Context
+  context: Context | Record<string, any>;
 }): Promise<Record<string, unknown> | undefined> => {
   const toolName = params.tool?.name;
 
@@ -255,41 +255,79 @@ export const toolGuardrailCallback = async (params: {
     );
   }
 
+  // 1f. Normalize get_district_data names to Title Case when all-lower/all-upper (Playg backend lookup is case-sensitive)
+  if (toolName === "get_district_data" && params.args) {
+    const toDistrictTitleCase = (val: string): string => {
+      const trimmed = val.trim().replace(/\s+/g, " ");
+      if (!trimmed) return trimmed;
+      if (trimmed === trimmed.toLowerCase() || trimmed === trimmed.toUpperCase()) {
+        return trimmed.replace(/\b[a-zA-Z]+/g, (w) => w[0].toUpperCase() + w.slice(1).toLowerCase());
+      }
+      return trimmed;
+    };
+    if (typeof params.args.dtname === "string") {
+      params.args.dtname = toDistrictTitleCase(params.args.dtname);
+    }
+    if (Array.isArray(params.args.multipleDtnames)) {
+      params.args.multipleDtnames = params.args.multipleDtnames.map((d) =>
+        typeof d === "string" ? toDistrictTitleCase(d) : d,
+      );
+    }
+    console.log(
+      `🔧 [Guardrail] Normalized get_district_data args:`,
+      JSON.stringify({ dtname: params.args.dtname, multipleDtnames: params.args.multipleDtnames }),
+    );
+  }
+
   if (!toolName || !GUARDED_TOOLS.has(toolName)) {
     return undefined; // Not guarded — allow execution
   }
 
-  // Check session state for a prior permission grant
-  const key = grantKey(toolName);
-  const state = params.context?.state;
+  const confirmation = (params.context as Context | undefined)?.toolConfirmation;
+  const meta = getGuardedToolConfirmationMeta(toolName);
 
-  if (state && state[key] === true) {
-    // Permission was granted — consume the grant (one-time) and allow
-    console.log(`🛡️ [Guardrail] Permission GRANTED for "${toolName}" — allowing execution.`);
-    state[key] = false; // Reset so next call requires fresh permission
-    return undefined; // Allow the actual tool to execute
+  if (!confirmation) {
+    if (typeof (params.context as Context | undefined)?.requestConfirmation === "function") {
+      (params.context as Context).requestConfirmation({
+        hint: meta.message,
+        payload: {
+          toolName,
+          title: meta.title,
+          message: meta.message,
+          confirmOption: meta.confirmOption,
+          declineOption: meta.declineOption,
+          options: meta.options,
+          args: params.args || {},
+        },
+      });
+    }
+    console.log(
+      `🛡️ [Guardrail] Requested ADK native confirmation for "${toolName}" — pausing invocation.`,
+    );
+    return {
+      status: "AWAITING_CONFIRMATION",
+      toolName,
+      message: meta.message,
+    };
   }
 
-  // BLOCKED — tell the LLM it must ask permission first
-  console.log(`🚫 [Guardrail] BLOCKED "${toolName}" — no permission granted. Agent must call request_user_permission first.`);
-  return {
-    status: "BLOCKED",
-    error: `EXECUTION BLOCKED: "${toolName}" is a critical/destructive action that can cause data loss. ` +
-      `You MUST call the "request_user_permission" tool FIRST with for_tool="${toolName}" to get explicit user consent. ` +
-      `Do NOT attempt to call "${toolName}" again until the user grants permission via the modal. ` +
-      `Include a clear explanation of what will happen (e.g., "This will permanently delete all layers from the map and Supabase database").`,
-  };
-};
+  if (!confirmation.confirmed) {
+    console.log(
+      `🚫 [Guardrail] User DECLINED confirmation for "${toolName}" — skipping execution.`,
+    );
+    return {
+      status: "CANCELLED_BY_USER",
+      toolName,
+      cancelled: true,
+      message:
+        `The user declined permission to run "${toolName}". ` +
+        `No map layers or geometry were modified. Do NOT retry "${toolName}". ` +
+        `Acknowledge the cancellation politely and confirm everything was kept intact.`,
+    };
+  }
 
-/**
- * NOTE: permissionGrantCallback was REMOVED.
- * ─────────────────────────────────────────────────────────────
- * The grant flag is now set in route.ts ONLY when the user
- * actually responds to the permission modal (not eagerly when
- * the agent calls request_user_permission).
- *
- * This prevents:
- *  1. Actions executing before the user grants permission
- *  2. Infinite permission loops on subsequent turns
- * ─────────────────────────────────────────────────────────────
- */
+  console.log(
+    `✅ [Guardrail] ADK confirmation APPROVED for "${toolName}" — allowing execution.`,
+  );
+  return undefined;
+};
